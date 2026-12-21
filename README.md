@@ -11,7 +11,7 @@
 
 ## Release status
 
-The current public application release is **4.0.14**.
+The current public application release is **4.0.16**.
 
 ## What's new:
 
