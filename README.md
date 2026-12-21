@@ -1,4 +1,6 @@
-<img width="400" alt="FORDISC 4.0 logo" src="https://github.com/user-attachments/assets/53f5fe80-698b-4b2a-a600-3157a53057ea" />FORDISC 4.0
+<img width="400" alt="FORDISC 4.0 logo" src="https://github.com/user-attachments/assets/53f5fe80-698b-4b2a-a600-3157a53057ea" />
+
+##FORDISC 4.0##
 Public project information, access details, release notes, and contributor acknowledgments for FORDISC 4.0.
 
 Launch FORDISC 4.0 · Purchase access through UTK · View release notes
