@@ -1,15 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { analyze, analyzeCustomReference, analyzeModuleTestCase, analyzePostcranialDfa, analyzeStature, apiGet } from './api';
+import { analyze, analyzeCustomReference, analyzeModuleTestCase, analyzePostcranialDfa, analyzeStature, apiGet, apiPost } from './api';
 import { fixtures } from './fixtures';
-import type { AnalysisOptions, AnalyzeResponse, ModuleId, ModuleMetadata, VariableMetadata, Workflow } from './types';
+import OpenCaseMenu from './OpenCaseMenu';
+import type { AnalysisOptions, AnalyzeResponse, GroupRecord, ModuleId, ModuleMetadata, VariableMetadata, Workflow } from './types';
 import { applyLanguageToDocument, localizeHtmlDocument, persistInterfaceLanguage, readStoredInterfaceLanguage, translateKey, translateText } from './i18n';
 import type { InterfaceLanguage } from './i18n';
 import { useFd4Access } from './access';
+import ImportDatasetScreen, { IMPORTED_RUN_ISSUE_ID, ImportedAnalysisOptions, ImportedMeasurementEntry, ImportedRunButton } from './ImportDatasetScreen';
+import { buildImportedDatasetRequest, importedAnalysisVariables, importedDatasetReadiness, parseImportedExcludeIds, restoreImportedDatasetState } from './importDataset';
+import type { DatasetAnalysisResponse, DatasetPreflight, ImportedDatasetState } from './importDataset';
 import ReferenceGroupWorldMap from './ReferenceGroupWorldMap';
-import { collectLatestCaseReportAnalyses } from './caseReport';
-import type { CaseReportAnalysis, CaseReportDisplaySettings, CaseReportGraphSnapshot } from './caseReport';
-import { analyzeResponseForDisplay, internationalGroupTextForDisplay } from './groupLabels';
+import ReferenceGroupCards, { internationalReferenceRegions } from './ReferenceGroupCards';
+import './compactReferenceDisclosure.css';
+import { caseReportLaneLabel, collectLatestCaseReportAnalyses, importedDatasetName } from './caseReport';
+import type { CaseReportAnalysis, CaseReportDisplaySettings, CaseReportGraphSnapshot, CaseReportRunSettings } from './caseReport';
+import { importedRunDetailRows } from './importRunDetails';
+import { SHAPE_OPTION_HELP, SHAPE_STEPWISE_OPTION_HELP, shapeDetailsRows, usesShapeMeasurementScale } from './shapeDetails';
+import { sanitizeReportGraphSvg } from './reportGraphSnapshots';
+import { analyzeResponseForDisplay, importedDatasetDisplayLabels, importedDisplayLabel, importedTableCellLabel, internationalGroupTextForDisplay, labelForDatasetCode } from './groupLabels';
+import type { ImportedDisplayLabels } from './groupLabels';
+import { applyViewModeToDocument, isDarkViewMode, isViewMode, persistViewMode, readStoredViewMode, viewModeLabel } from './viewMode';
+import type { ViewMode } from './viewMode';
+import { buildCanonicalSexDisplay, CANONICAL_REFERENCE_SEX_ORDER } from './canonicalSexDisplay';
+import type { CanonicalReferenceSex, CanonicalSexDisplay } from './canonicalSexDisplay';
+import WorkflowRunBar from './WorkflowRunBar';
+import type { WorkflowRunAction } from './WorkflowRunBar';
 
 const DEFAULT_MODULE: ModuleId = 'cranial_fdb_dfa';
 type SortGroupsMode = 'distance' | 'group_name';
@@ -49,6 +65,7 @@ const SCREEN_ORDER = [
   'notes_run_log',
   'export_report',
   'analysis_options',
+  'import_dataset',
   'help',
   'reference_group_world_map'
 ];
@@ -64,6 +81,7 @@ const SCREEN_TITLES: Record<string, string> = {
   export_report: 'Export / Report',
   analysis_options: 'Analysis Options',
   import_data: 'Import Data',
+  import_dataset: 'Import Dataset',
   help: 'Help'
 };
 
@@ -78,6 +96,7 @@ const SCREEN_TRANSLATION_KEYS: Record<string, string> = {
   export_report: 'nav.export_report',
   analysis_options: 'nav.analysis_options',
   import_data: 'nav.import_data',
+  import_dataset: 'nav.import_dataset',
   help: 'nav.help'
 };
 
@@ -91,6 +110,7 @@ function localizedScreenTitle(screenId: string, language: InterfaceLanguage) {
 }
 
 const CRANIAL_FDB_CALCULATED = new Set(['NAA', 'PRA', 'BAA', 'NBA', 'BBA', 'BRA']);
+const CRANIAL_FDB_MANDIBULAR = new Set(['GNI', 'HMF', 'TMF', 'GOG', 'CDL', 'WRB', 'MLN', 'XRH', 'MAN']);
 const CRANIAL_HOWELLS_CALCULATED = new Set([
   'NAA', 'PRA', 'BAA', 'NBA', 'BBA', 'BRA', 'SSA', 'NFA', 'DKA', 'NDA', 'SIA', 'FRA', 'PAA', 'OCA', 'RFA', 'RPA', 'ROA', 'BSA', 'SBA', 'SLA', 'TBA'
 ]);
@@ -101,10 +121,14 @@ const STATURE_REFERENCE_OPTIONS: Array<{ value: StatureReference; label: string;
   { value: '20th_c_fstats', label: '20th C FStats', description: 'FDB 20th-century forensic statures.' }
 ];
 
-const STATURE_GROUP_OPTIONS = ['Any', 'BF', 'BM', 'WF', 'WM', 'HM'];
+const STATURE_GROUP_OPTIONS: Record<StatureReference, readonly string[]> = {
+  '19th_c_cstats': ['Any', 'BF', 'BM', 'WF', 'WM'],
+  trotter_mstats: ['Any', 'BM', 'WM'],
+  '20th_c_fstats': ['Any', 'BF', 'BM', 'WF', 'WM', 'HM']
+};
 const STATURE_VARIABLE_ORDER = ['CALCXL', 'CLAXLN', 'FEMBLN', 'FEMXLN', 'FIBXLN', 'HUMXLN', 'INNOHT', 'RADXLN', 'SACAHT', 'SCAPHT', 'TIBXLN', 'ULNXLN', 'ULNPHL'];
 const DEFAULT_STATURE_SETTINGS = {
-  level: '0.90',
+  level: '0.95',
   maxTerms: '3',
   displayRows: '25',
   birthyearMin: '1930',
@@ -130,6 +154,33 @@ type ClientValidation = {
   errors: ClientValidationItem[];
   byVariable: Record<string, ClientValidationItem[]>;
 };
+
+const EMPTY_CLIENT_VALIDATION: ClientValidation = { warnings: [], errors: [], byVariable: {} };
+
+function importedDatasetSignature(state: ImportedDatasetState | null): string | null {
+  if (!state) return null;
+  const variables = importedAnalysisVariables(state);
+  return JSON.stringify({
+    groupColumn: state.groupColumn,
+    idColumn: state.idColumn,
+    groups: state.groups,
+    variables,
+    unknown: state.classifyUnknown ? variables.map((column) => state.unknown[column] ?? '') : null,
+    rate: state.rate,
+    transformation: state.transformation,
+    stepwise: state.stepwise,
+    stepwiseOptions: state.stepwise === 'none' ? null : {
+      minVariables: state.stepwiseMinVars,
+      maxVariables: state.stepwiseMaxVars,
+      threshold: state.stepwiseThreshold,
+      turbo: state.stepwiseTurbo,
+      weighting: state.stepwiseWeighting
+    },
+    nearestNeighborCount: state.nearestNeighborCount,
+    outlierThreshold: state.outlierThreshold,
+    excludeIdsText: state.excludeIdsText
+  });
+}
 
 type HelpDocument = {
   title: string;
@@ -190,6 +241,7 @@ type RunLogDisplaySettings = {
   classificationMatrixMode: ClassificationMatrixMode;
   typicalityDisplay: TypicalityDisplaySettings;
   statureUnits: StatureUnits;
+  viewMode?: ViewMode;
 };
 
 type LegacyRunLogSummary = {
@@ -210,9 +262,14 @@ type RunLogEntry = {
   caseId: string;
   resultSnapshot?: AnalyzeResponse;
   displaySettings?: RunLogDisplaySettings;
+  analysisSettings?: CaseReportRunSettings;
   graphSnapshots?: CaseReportGraphSnapshot[];
   legacySummary?: LegacyRunLogSummary;
 };
+
+function isImportedRun(entry: RunLogEntry) {
+  return entry.module === 'imported_dataset' || entry.resultSnapshot?.operation === 'imported_dataset_dfa';
+}
 
 type CaseModuleState = {
   selected_variables: string[];
@@ -262,6 +319,8 @@ export default function App() {
   const isFreeTier = authorization.access_tier === 'free';
   const isStudentTier = authorization.access_tier === 'student';
   const isFullTier = authorization.access_tier === 'full';
+  const canImportDataset = authorization.authenticated && isFullTier && capabilities.import_dataset === true
+    && capabilities.screens.includes('import_dataset');
   const [selectedModule, setSelectedModule] = useState<ModuleId>(DEFAULT_MODULE);
   const [activeScreen, setActiveScreen] = useState<string>(() => (
     authorization.access_tier === 'free'
@@ -270,6 +329,19 @@ export default function App() {
         ? 'measurement_entry'
         : 'start_case_setup'
   ));
+  const [workspaceSource, setWorkspaceSource] = useState<'module' | 'imported_dataset'>('module');
+  const [importedDataset, setImportedDataset] = useState<ImportedDatasetState | null>(null);
+  const [importedResult, setImportedResult] = useState<AnalyzeResponse | null>(null);
+  const [importedResultSignature, setImportedResultSignature] = useState<string | null>(null);
+  const [importedLastRunAt, setImportedLastRunAt] = useState<string | null>(null);
+  const [importedProblem, setImportedProblem] = useState<DatasetPreflight | null>(null);
+  const [importedApiError, setImportedApiError] = useState<Record<string, any> | null>(null);
+  const importedRunSequence = useRef(0);
+  const importedRunInFlight = useRef(false);
+  const previousModuleScreen = useRef(activeScreen);
+  const previousDatasetScreen = useRef('import_dataset');
+  const inImportDataset = canImportDataset && activeScreen === 'import_dataset';
+  const usingImportedDataset = canImportDataset && importedDataset !== null && workspaceSource === 'imported_dataset';
   const [modules, setModules] = useState<ModuleMetadata[]>([]);
   const [variables, setVariables] = useState<VariableMetadata[]>([]);
   const [analysisOptions, setAnalysisOptions] = useState<AnalysisOptions | null>(null);
@@ -289,6 +361,8 @@ export default function App() {
   const [caseId, setCaseId] = useState('');
   const [reportAnalystName, setReportAnalystName] = useState('');
   const [interfaceLanguage, setInterfaceLanguage] = useState<InterfaceLanguage>(readStoredInterfaceLanguage);
+  const [viewMode, setViewMode] = useState<ViewMode>(readStoredViewMode);
+  const [matchFd3AxisDirection, setMatchFd3AxisDirection] = useState(true);
   const [caseNotes, setCaseNotes] = useState('');
   const [runLogEntries, setRunLogEntries] = useState<RunLogEntry[]>([]);
   const [caseModuleStates, setCaseModuleStates] = useState<Partial<Record<ModuleId, CaseModuleState>>>({});
@@ -326,6 +400,8 @@ export default function App() {
   const [lastRunSignature, setLastRunSignature] = useState<string | null>(null);
   const [importDataEnabled, setImportDataEnabled] = useState(false);
   const caseFileInputRef = useRef<HTMLInputElement | null>(null);
+  const savedCaseLoadSequence = useRef(0);
+  const unavailableImportForSave = useRef<unknown>(null);
   const fd3CaseFileInputRef = useRef<HTMLInputElement | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
   const [useCustomReferenceAnalysis, setUseCustomReferenceAnalysis] = useState(false);
@@ -340,8 +416,11 @@ export default function App() {
   const previousActiveScreenRef = useRef(activeScreen);
   const announcementCounterRef = useRef(0);
   const [accessibilityAnnouncement, setAccessibilityAnnouncement] = useState<{ id: number; text: string; urgent: boolean } | null>(null);
-  const displayResult = useMemo(() => analyzeResponseForDisplay(result), [result]);
-  const displayRunLogEntries = useMemo(() => runLogEntries.map(runLogEntryForDisplay), [runLogEntries]);
+  const currentResult = usingImportedDataset ? importedResult : result;
+  const displayResult = useMemo(() => analyzeResponseForDisplay(currentResult), [currentResult]);
+  const displayRunLogEntries = useMemo(() => runLogEntries
+    .filter((entry) => canImportDataset || !isImportedRun(entry))
+    .map(runLogEntryForDisplay), [runLogEntries, canImportDataset]);
 
   function announceAccessibility(text: string, urgent = false) {
     announcementCounterRef.current += 1;
@@ -459,6 +538,11 @@ export default function App() {
   }, [interfaceLanguage]);
 
   useEffect(() => {
+    persistViewMode(viewMode);
+    applyViewModeToDocument(viewMode);
+  }, [viewMode]);
+
+  useEffect(() => {
     caseModuleStatesRef.current = caseModuleStates;
   }, [caseModuleStates]);
 
@@ -534,12 +618,13 @@ export default function App() {
   );
   const resolvedStatureSelection = useMemo(
     () => resolveStandaloneStatureSelection(
+      statureReference,
       statureGroupMode,
       statureManualGroup,
       lastPostcranialClassifiedGroup,
       Boolean(lastPostcranialDfaSignature && lastPostcranialDfaSignature === dfaAnalysisSignature)
     ),
-    [statureGroupMode, statureManualGroup, lastPostcranialClassifiedGroup, lastPostcranialDfaSignature, dfaAnalysisSignature]
+    [statureReference, statureGroupMode, statureManualGroup, lastPostcranialClassifiedGroup, lastPostcranialDfaSignature, dfaAnalysisSignature]
   );
   const statureAnalysisSignature = useMemo(
     () => buildStatureAnalysisSignature(effectiveCaseValues, selectedStatureVariableSet, checkMeasurementErrors, statureLevel, statureMaxTerms, statureDisplayRows, statureBirthyearMin, statureBirthyearMax, statureIncludeBirthyearMissing, statureReference, statureGroupMode, statureManualGroup, statureSortBy, resolvedStatureSelection.group),
@@ -547,9 +632,10 @@ export default function App() {
   );
   const resultSignature = result?.operation === 'stature' ? statureAnalysisSignature : dfaAnalysisSignature;
   const resultIsStale = Boolean(result && lastRunSignature && lastRunSignature !== resultSignature);
+  const minimumDfaVariables = transformationMode === 'shape' ? 2 : 1;
   const readyToRunDfa =
     capabilities.arbitrary_analysis &&
-    selectedVariableCount > 0 &&
+    selectedVariableCount >= minimumDfaVariables &&
     (hasCustomReferenceAnalysis || selectedGroups.size >= minimumGroupCount) &&
     clientValidation.errors.length === 0;
   const readyToRunStature =
@@ -560,6 +646,17 @@ export default function App() {
     resolvedStatureSelection.ready;
   const canRunDfa = readyToRunDfa && !loading;
   const canRunStature = readyToRunStature && !loading;
+  const importedRunIssue = importedDataset ? importedDatasetReadiness(importedDataset) : null;
+  const canRunImported = usingImportedDataset && !loading && !importedRunIssue;
+  const importedAnalysisSignature = importedDatasetSignature(importedDataset);
+  const importedResultIsStale = Boolean(importedResult && importedResultSignature !== importedAnalysisSignature);
+  const workspaceExcludeIds = usingImportedDataset ? importedDataset?.excludeIdsText ?? '' : excludeIdsText;
+  const workspaceClassifyCase = usingImportedDataset ? importedDataset?.classifyUnknown ?? false : classifyCase;
+
+  function setWorkspaceExcludeIds(value: string) {
+    if (usingImportedDataset && importedDataset) updateImportedDataset({ ...importedDataset, excludeIdsText: value });
+    else if (!usingImportedDataset) setExcludeIdsText(value);
+  }
 
   const groupedVariables = useMemo(() => {
     const groups = new Map<string, VariableMetadata[]>();
@@ -574,12 +671,12 @@ export default function App() {
     ] as const);
   }, [variables]);
 
-  function isDefaultSelectableVariable(variable: VariableMetadata) {
-    // FD3-style standard cranial analyses restore calculated/auxiliary values but do not
-    // check them by default.  Users may still explicitly toggle them if a supported
-    // workflow calls for it.
-    if (selectedModule === 'cranial_fdb_dfa' && CRANIAL_FDB_CALCULATED.has(variable.variable)) return false;
-    if (selectedModule === 'cranial_howells_dfa' && CRANIAL_HOWELLS_CALCULATED.has(variable.variable)) return false;
+  function isDefaultSelectableVariable(variable: VariableMetadata, moduleId = selectedModule) {
+    if (moduleId === 'cranial_fdb_dfa') {
+      if (CRANIAL_FDB_CALCULATED.has(variable.variable)) return false;
+      return useCustomReferenceAnalysis || variable.default_analysis_candidate !== false;
+    }
+    if (moduleId === 'cranial_howells_dfa' && CRANIAL_HOWELLS_CALCULATED.has(variable.variable)) return false;
     return true;
   }
 
@@ -619,14 +716,36 @@ export default function App() {
     const activeNames = new Set(moduleVariables.map((variable) => variable.variable));
     const nextEffectiveValues = { ...caseValues, ...calculateCranialValues(caseValues) };
     const populated = moduleVariables
-      .filter((variable) => activeNames.has(variable.variable) && String(nextEffectiveValues[variable.variable] ?? '').trim() !== '')
+      .filter((variable) => activeNames.has(variable.variable)
+        && isDefaultSelectableVariable(variable, moduleId)
+        && String(nextEffectiveValues[variable.variable] ?? '').trim() !== '')
       .map((variable) => variable.variable);
     setIncludedVariables(new Set(filterDefaultSelectableNames(populated, moduleId, moduleVariables)));
     setSelectedGroups(new Set());
   }
 
+  function switchToDatasetWorkspace(screen: string) {
+    if (!canImportDataset || loading) return;
+    if (!usingImportedDataset && !inImportDataset) previousModuleScreen.current = activeScreen;
+    if (importedDataset) setWorkspaceSource('imported_dataset');
+    setActiveScreen(screen);
+  }
+
+  function openDatasetWorkspace() {
+    switchToDatasetWorkspace('import_dataset');
+  }
+
   function changeModule(moduleId: ModuleId) {
-    if (moduleId === selectedModule || !capabilities.modules.includes(moduleId)) return;
+    if (!capabilities.modules.includes(moduleId)) return;
+    if (usingImportedDataset) {
+      if (loading) return;
+      previousDatasetScreen.current = activeScreen;
+      setWorkspaceSource('module');
+    }
+    if (moduleId === selectedModule) {
+      if (usingImportedDataset || inImportDataset) setActiveScreen(previousModuleScreen.current);
+      return;
+    }
     if (!isFreeTier) storeCurrentModuleState();
     setUseCustomReferenceAnalysis(false);
     setVariableSelectionStatus('');
@@ -640,6 +759,8 @@ export default function App() {
 
   function loadValidationExample() {
     if (!capabilities.manual_data_entry) return;
+    savedCaseLoadSequence.current += 1;
+    replaceSavedImportedCase(null);
     setVariableSelectionStatus('');
     resetAnalysisOptionsToDefaults();
     const fixture = fixtures[selectedModule];
@@ -678,6 +799,14 @@ export default function App() {
   }
 
   function saveCurrentCase() {
+    const hasImportedSource = Boolean(importedDataset || unavailableImportForSave.current);
+    const hasImportedRuns = runLogEntries.some(isImportedRun);
+    if (hasImportedSource || hasImportedRuns) {
+      const disclosure = hasImportedSource
+        ? 'This case file includes the full imported reference table, including unselected rows and columns, along with entered unknown values and saved results. Share it only with people authorized to receive that data. Save case?'
+        : 'This case file includes saved imported-dataset results, which can contain reference IDs and entered unknown values. Share it only with people authorized to receive that data. Save case?';
+      if (!window.confirm(translateText(disclosure, interfaceLanguage))) return;
+    }
     const moduleStatesForSave = {
       ...caseModuleStatesRef.current,
       [selectedModule]: currentModuleStateSnapshot()
@@ -685,9 +814,19 @@ export default function App() {
     caseModuleStatesRef.current = moduleStatesForSave;
     setCaseModuleStates(moduleStatesForSave);
     const activeSavedState = moduleStatesForSave[selectedModule] ?? currentModuleStateSnapshot();
+    const resultMatchesImport = importedResultSignature === importedDatasetSignature(importedDataset);
+    const savedImport = importedDataset ? {
+      state: importedDataset,
+      active: workspaceSource === 'imported_dataset',
+      result: resultMatchesImport ? importedResult : null,
+      previous_result: !resultMatchesImport && importedResult ? importedResult : undefined,
+      last_run_at: importedLastRunAt,
+      display: { sortGroupsMode, classificationMatrixMode, typicalityDisplay, outputSections }
+    } : unavailableImportForSave.current;
     const payload = {
       file_type: 'fordisc4_case',
       schema_version: 4,
+      supports_fdb_mandibular_selection: true,
       case_scope: 'case',
       saved_at: new Date().toISOString(),
       app: 'FORDISC 4.0',
@@ -713,7 +852,8 @@ export default function App() {
         units: statureUnits
       },
       case_notes: caseNotes,
-      run_log: runLogEntries
+      run_log: runLogEntries,
+      ...(savedImport ? { imported_dataset: savedImport } : {})
     };
     const safeCaseId = sanitizeFileName(caseId.trim() || 'case');
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/vnd.fordisc4.case+json;charset=utf-8' });
@@ -781,6 +921,8 @@ export default function App() {
   }
 
   function applyLegacyFd3Case(preview: LegacyFd3CasePreview) {
+    savedCaseLoadSequence.current += 1;
+    replaceSavedImportedCase(null);
     resetAnalysisOptionsToDefaults();
     setCaseId(preview.caseId || preview.fileName.replace(/\.[^.]+$/i, ''));
     setCaseValues(preview.measurements);
@@ -816,13 +958,17 @@ ${preview.comments}` : '');
 
   function handleSavedCaseFile(file: File | null) {
     if (!file) return;
+    const sequence = ++savedCaseLoadSequence.current;
+    if (caseFileInputRef.current) caseFileInputRef.current.value = '';
     const reader = new FileReader();
-    reader.onload = async () => {
+    reader.onload = () => {
+      if (sequence !== savedCaseLoadSequence.current) return;
       try {
         const parsed = JSON.parse(String(reader.result ?? '{}'));
         if (parsed.file_type !== 'fordisc4_case' || !parsed.measurements || typeof parsed.measurements !== 'object') {
           throw new Error('This does not look like a Fordisc 4 case file.');
         }
+        const savedImport = canImportDataset ? readSavedImportedCase(parsed.imported_dataset) : null;
         const nextMeasurements: Record<string, string> = {};
         for (const [key, value] of Object.entries(parsed.measurements as Record<string, any>)) {
           if (value !== undefined && value !== null) nextMeasurements[key] = String(value);
@@ -841,18 +987,23 @@ ${preview.comments}` : '');
         setClassifyCase(fallbackClassifyCase);
         setClassificationRateMode(fallbackRateMode);
         const savedStatureOptions = parsed.stature_options ?? {};
-        setStatureLevel(String(savedStatureOptions.level ?? '0.90'));
+        setStatureLevel(String(savedStatureOptions.level ?? DEFAULT_STATURE_SETTINGS.level));
         setStatureMaxTerms(String(savedStatureOptions.max_terms ?? '3'));
         setStatureDisplayRows(String(savedStatureOptions.display_rows ?? '25'));
         setStatureBirthyearMin(String(savedStatureOptions.birthyear_min ?? '1930'));
         setStatureBirthyearMax(String(savedStatureOptions.birthyear_max ?? ''));
         setStatureIncludeBirthyearMissing(savedStatureOptions.include_birthyear_missing !== false);
-        setStatureReference(['19th_c_cstats', 'trotter_mstats', '20th_c_fstats'].includes(savedStatureOptions.reference) ? savedStatureOptions.reference : '20th_c_fstats');
-        setStatureGroupMode(['any', 'classified', 'manual'].includes(savedStatureOptions.group_mode) ? savedStatureOptions.group_mode : 'any');
-        setStatureManualGroup(STATURE_GROUP_OPTIONS.includes(savedStatureOptions.manual_group) ? savedStatureOptions.manual_group : 'Any');
+        const savedReference = STATURE_REFERENCE_OPTIONS.find((option) => option.value === savedStatureOptions.reference)?.value
+          ?? DEFAULT_STATURE_SETTINGS.reference;
+        const savedManualGroup = STATURE_GROUP_OPTIONS[savedReference].find((group) => group === savedStatureOptions.manual_group);
+        setStatureReference(savedReference);
+        setStatureGroupMode(savedStatureOptions.group_mode === 'classified' ? 'classified'
+          : savedStatureOptions.group_mode === 'manual' && savedManualGroup ? 'manual' : 'any');
+        setStatureManualGroup(savedManualGroup ?? DEFAULT_STATURE_SETTINGS.manualGroup);
         setStatureSortBy(savedStatureOptions.sort_by === 'r_square' ? 'r_square' : 'prediction_interval');
         setStatureUnits(savedStatureOptions.units === 'cm' ? 'cm' : 'in');
-        setRunLogEntries(normalizeSavedRunLogEntries(parsed.run_log, Number(parsed.schema_version ?? 0)));
+        const savedRunLog = normalizeSavedRunLogEntries(parsed.run_log, Number(parsed.schema_version ?? 0));
+        setRunLogEntries(savedRunLog);
         const savedVariables = Array.isArray(parsed.selected_variables) ? parsed.selected_variables.map((value: any) => String(value)) : Object.keys(nextMeasurements);
         const savedGroups = Array.isArray(parsed.selected_groups) ? parsed.selected_groups.map((value: any) => String(value)) : [];
         const normalizedModuleStates = normalizeSavedCaseModuleStates(parsed, nextModule, savedVariables, savedGroups, fallbackClassifyCase, fallbackRateMode);
@@ -881,23 +1032,49 @@ ${preview.comments}` : '');
         setLastPostcranialDfaSignature(null);
         setLegacyCasePreview(null);
         setLegacyCaseStatus('');
-        setActiveScreen('measurement_entry');
+        replaceSavedImportedCase(savedImport, canImportDataset ? null : parsed.imported_dataset ?? null);
+        setActiveScreen(savedImport?.active ? (savedImport.result ? 'results' : 'import_dataset') : 'measurement_entry');
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Saved case could not be opened.';
-        setApiError({ message });
+        if (workspaceSource === 'imported_dataset') setImportedApiError({ message });
+        else setApiError({ message });
         setActiveScreen('results');
-      } finally {
-        if (caseFileInputRef.current) caseFileInputRef.current.value = '';
       }
     };
     reader.onerror = () => {
-      setApiError({ message: 'Saved case file could not be read.' });
+      if (sequence !== savedCaseLoadSequence.current) return;
+      const message = 'Saved case file could not be read.';
+      if (workspaceSource === 'imported_dataset') setImportedApiError({ message });
+      else setApiError({ message });
       setActiveScreen('results');
     };
     reader.readAsText(file);
   }
 
+  function replaceSavedImportedCase(saved: ReturnType<typeof readSavedImportedCase>, unavailableImport: unknown = null) {
+    unavailableImportForSave.current = unavailableImport;
+    cancelImportedRun();
+    previousModuleScreen.current = 'measurement_entry';
+    previousDatasetScreen.current = saved?.result ? 'results' : 'import_dataset';
+    setImportedDataset(saved?.state ?? null);
+    setWorkspaceSource(saved?.active ? 'imported_dataset' : 'module');
+    setImportedResult(saved?.result ?? null);
+    setImportedResultSignature(saved?.result && !saved.resultIsStale && !saved.result.result.classification_safeguard?.enabled
+      ? importedDatasetSignature(saved.state) : null);
+    setImportedLastRunAt(saved?.result ? saved.lastRunAt : null);
+    setImportedProblem(null);
+    setImportedApiError(null);
+    if (saved) {
+      setSortGroupsMode(saved.display.sortGroupsMode);
+      setClassificationMatrixMode(saved.display.classificationMatrixMode);
+      setTypicalityDisplay(saved.display.typicalityDisplay);
+      setOutputSections(saved.display.outputSections);
+    }
+  }
+
   function resetCurrentWorkspace(targetScreen: string) {
+    savedCaseLoadSequence.current += 1;
+    replaceSavedImportedCase(null);
     setVariableSelectionStatus('');
     resetAnalysisOptionsToDefaults();
     if (capabilities.modules.includes(DEFAULT_MODULE)) setSelectedModule(DEFAULT_MODULE);
@@ -1022,7 +1199,8 @@ ${preview.comments}` : '');
   }
 
   function selectAllVariables() {
-    const selectableNames = variables.filter(isDefaultSelectableVariable).map((variable) => variable.variable);
+    const usesFdbDefaults = selectedModule === 'cranial_fdb_dfa' && !useCustomReferenceAnalysis;
+    const selectableNames = variables.filter((variable) => isDefaultSelectableVariable(variable)).map((variable) => variable.variable);
     if (!classifyCase) {
       setIncludedVariables((current) => {
         const next = new Set(current);
@@ -1030,7 +1208,9 @@ ${preview.comments}` : '');
         for (const variable of selectableNames) next.add(variable);
         return next;
       });
-      setVariableSelectionStatus(`${selectableNames.length} available measurements selected for group-only analysis.`);
+      setVariableSelectionStatus(usesFdbDefaults
+        ? `${selectableNames.length} standard cranial measurements selected. Select mandibular measurements individually.`
+        : `${selectableNames.length} available measurements selected for group-only analysis.`);
       return;
     }
 
@@ -1041,9 +1221,15 @@ ${preview.comments}` : '');
       for (const variable of populatedNames) next.add(variable);
       return next;
     });
-    setVariableSelectionStatus(populatedNames.length
-      ? `${populatedNames.length} entered measurements selected.`
-      : 'No entered measurements are available to select. Uncheck Classify Case to select blank variables for group-only analysis.');
+    if (usesFdbDefaults) {
+      setVariableSelectionStatus(populatedNames.length
+        ? `${populatedNames.length} entered standard cranial measurements selected. Select mandibular measurements individually.`
+        : 'No standard cranial measurements are entered. Select mandibular measurements individually, or uncheck Classify Case for group-only analysis.');
+    } else {
+      setVariableSelectionStatus(populatedNames.length
+        ? `${populatedNames.length} entered measurements selected.`
+        : 'No entered measurements are available to select. Uncheck Classify Case to select blank variables for group-only analysis.');
+    }
   }
 
   function clearSelectedVariables() {
@@ -1079,8 +1265,11 @@ ${preview.comments}` : '');
   }
 
   function clearRunLog() {
-    if (!runLogEntries.length) return;
-    if (window.confirm('Clear all run-log entries for this case?')) setRunLogEntries([]);
+    if (!displayRunLogEntries.length) return;
+    const prompt = canImportDataset ? 'Clear all run-log entries for this case?' : 'Clear the displayed run-log entries for this case?';
+    if (window.confirm(translateText(prompt, interfaceLanguage))) {
+      setRunLogEntries((current) => canImportDataset ? [] : current.filter(isImportedRun));
+    }
   }
 
   function changeStepwiseMode(mode: StepwiseMode) {
@@ -1121,6 +1310,14 @@ ${preview.comments}` : '');
     setTypicalityDisplay({ ...DEFAULT_TYPICALITY_DISPLAY });
   }
 
+  function changeStatureReference(reference: StatureReference) {
+    setStatureReference(reference);
+    if (!STATURE_GROUP_OPTIONS[reference].includes(statureManualGroup)) {
+      setStatureManualGroup(DEFAULT_STATURE_SETTINGS.manualGroup);
+      if (statureGroupMode === 'manual') setStatureGroupMode('any');
+    }
+  }
+
   function numericCasePayload(includeCaseValues: boolean) {
     const numericCase: Record<string, number | string> = {};
     if (!includeCaseValues) return numericCase;
@@ -1133,7 +1330,7 @@ ${preview.comments}` : '');
     return numericCase;
   }
 
-  function recordSuccessfulAnalysis(response: AnalyzeResponse, signature: string, groupsForLog: string[]) {
+  function recordSuccessfulAnalysis(response: AnalyzeResponse, signature: string, groupsForLog: string[], submitted: Record<string, unknown>) {
     setResult(response);
     announceAccessibility(translateKey(response.operation === 'stature' ? 'a11y.stature_complete' : 'a11y.analysis_complete', interfaceLanguage));
     setLastRunSignature(signature);
@@ -1151,10 +1348,118 @@ ${preview.comments}` : '');
       sortGroupsMode,
       classificationMatrixMode,
       typicalityDisplay,
-      statureUnits
+      statureUnits,
+      viewMode,
+      matchFd3AxisDirection,
+      analysisSettings: normalizeCaseReportRunSettings({
+        measurementChecking: submitted.check_measurement_errors,
+        outlierThreshold: submitted.outlier_detection_threshold,
+        nearestNeighbors: submitted.nearest_neighbor_count,
+        excludedIds: submitted.exclude_ids
+      })
     })]);
     setActiveScreen('results');
     focusActiveScreenSoon();
+  }
+
+  function cancelImportedRun() {
+    importedRunSequence.current += 1;
+    if (importedRunInFlight.current) {
+      importedRunInFlight.current = false;
+      setLoading(false);
+      setActiveAnalysisTask(null);
+    }
+  }
+
+  function updateImportedDataset(next: ImportedDatasetState | null) {
+    if (next?.source !== importedDataset?.source) {
+      cancelImportedRun();
+      previousDatasetScreen.current = 'import_dataset';
+      setWorkspaceSource(next ? 'imported_dataset' : 'module');
+      setImportedResult(null);
+      setImportedResultSignature(null);
+      setImportedLastRunAt(null);
+    }
+    setImportedDataset(next);
+    setImportedProblem(null);
+    setImportedApiError(null);
+  }
+
+  function openImportedMeasurements() {
+    if (importedDataset && !importedDataset.classifyUnknown) {
+      updateImportedDataset({ ...importedDataset, classifyUnknown: true });
+    }
+    setActiveScreen('measurement_entry');
+  }
+
+  async function runImportedAnalysis() {
+    if (!canRunImported || !importedDataset) return;
+    const importedRunCommand = buildImportedDatasetRequest(importedDataset);
+    if (!('payload' in importedRunCommand)) {
+      setImportedProblem(null);
+      setImportedApiError({ message: importedRunCommand.error });
+      setActiveScreen('import_dataset');
+      announceAccessibility(importedRunCommand.error, true);
+      focusActiveScreenSoon();
+      return;
+    }
+    const sequence = ++importedRunSequence.current;
+    importedRunInFlight.current = true;
+    setLoading(true);
+    setActiveAnalysisTask('dfa');
+    setImportedProblem(null);
+    setImportedApiError(null);
+    announceAccessibility(translateKey('a11y.analysis_started', interfaceLanguage));
+    try {
+      const response = await apiPost<DatasetAnalysisResponse>('/analyze/imported-dataset', importedRunCommand.payload);
+      if (sequence !== importedRunSequence.current) return;
+      if (!response.ok || !response.result) {
+        setImportedProblem(response.diagnostics);
+        setActiveScreen('import_dataset');
+        announceAccessibility(response.diagnostics.error ?? translateKey('a11y.analysis_failed', interfaceLanguage), true);
+        focusActiveScreenSoon();
+        return;
+      }
+
+      const sourceId = importedDataset?.source.id;
+      if (sourceId && response.result.imported_dataset) {
+        response.result.imported_dataset.source_id = sourceId;
+      }
+      const runTime = new Date();
+      setImportedResult(response);
+      setImportedResultSignature(importedAnalysisSignature);
+      setImportedLastRunAt(runTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      setRunLogEntries((current) => [...current, buildRunLogEntry(response, {
+        timestamp: runTime.toLocaleString(),
+        module: 'imported_dataset',
+        caseId,
+        stepwiseMode: importedDataset.stepwise,
+        variables: importedRunCommand.variables,
+        groups: importedRunCommand.payload.groups,
+        sortGroupsMode,
+        classificationMatrixMode,
+        typicalityDisplay,
+        statureUnits,
+        viewMode,
+        matchFd3AxisDirection
+      })]);
+      setActiveScreen('results');
+      announceAccessibility(translateKey('a11y.analysis_complete', interfaceLanguage));
+      focusActiveScreenSoon();
+    } catch (error) {
+      if (sequence !== importedRunSequence.current) return;
+      const failure = error as Error & { body?: Record<string, any>; status?: number };
+      setImportedApiError({ status: failure.status, message: failure.message, body: failure.body });
+      setActiveScreen('import_dataset');
+      announceAccessibility(translateKey('a11y.analysis_failed', interfaceLanguage), true);
+      focusActiveScreenSoon();
+    } finally {
+      if (sequence === importedRunSequence.current) {
+        importedRunInFlight.current = false;
+        setLoading(false);
+        setActiveAnalysisTask(null);
+      }
+    }
   }
 
   async function runDfaAnalysis() {
@@ -1224,7 +1529,7 @@ ${preview.comments}` : '');
         setLastPostcranialClassifiedGroup(classifiedGroup);
         setLastPostcranialDfaSignature(dfaAnalysisSignature);
       }
-      recordSuccessfulAnalysis(response, dfaAnalysisSignature, groupsForLog);
+      recordSuccessfulAnalysis(response, dfaAnalysisSignature, groupsForLog, payload);
     } catch (error) {
       const enriched = error as Error & { body?: Record<string, any>; status?: number };
       setApiError({ status: enriched.status, message: enriched.message, body: enriched.body });
@@ -1253,7 +1558,7 @@ ${preview.comments}` : '');
       verbose: true,
       check_measurement_errors: checkMeasurementErrors,
       skip_measurement_check: !checkMeasurementErrors,
-      level: parseNumberOrDefault(statureLevel, 0.90),
+      level: parseNumberOrDefault(statureLevel, Number(DEFAULT_STATURE_SETTINGS.level)),
       max_terms: parseIntegerOrDefault(statureMaxTerms, 3),
       max_display_rows: parseIntegerOrDefault(statureDisplayRows, 25),
       birthyear_min: parseIntegerOrDefault(statureBirthyearMin, 1930),
@@ -1264,7 +1569,7 @@ ${preview.comments}` : '');
     if (statureBirthyearMax.trim()) payload.birthyear_max = Math.max(1, Math.round(Number(statureBirthyearMax)));
     try {
       const response = await analyzeStature(payload);
-      recordSuccessfulAnalysis(response, statureAnalysisSignature, [resolvedStatureSelection.group]);
+      recordSuccessfulAnalysis(response, statureAnalysisSignature, [resolvedStatureSelection.group], payload);
     } catch (error) {
       const enriched = error as Error & { body?: Record<string, any>; status?: number };
       setApiError({ status: enriched.status, message: enriched.message, body: enriched.body });
@@ -1303,7 +1608,9 @@ ${preview.comments}` : '');
         sortGroupsMode,
         classificationMatrixMode,
         typicalityDisplay,
-        statureUnits
+        statureUnits,
+        viewMode,
+        matchFd3AxisDirection
       })]);
       setActiveScreen('results');
       focusActiveScreenSoon();
@@ -1319,12 +1626,113 @@ ${preview.comments}` : '');
     }
   }
 
-  const currentReferenceGroupCount = analysisGroupCount(result);
+  const currentReferenceGroupCount = analysisGroupCount(currentResult);
   const wideTableScreen = currentReferenceGroupCount > WIDE_TABLE_GROUP_THRESHOLD
     && (activeScreen === 'results' || activeScreen === 'extended_results');
 
+  function getWorkflowRunActions(): WorkflowRunAction[] {
+    const copy = (en: string, es: string) => interfaceLanguage === 'es' ? es : en;
+    const processing = translateKey('app.processing', interfaceLanguage);
+    const run = translateKey('app.run_analysis', interfaceLanguage);
+    const ready = copy('Ready to run', 'Listo para ejecutar');
+    const unavailable = copy('Analysis is unavailable with this access level.', 'El análisis no está disponible con este nivel de acceso.');
+    const loadingSetup = copy('Loading analysis setup…', 'Cargando la configuración del análisis…');
+    const measurements = (count: number) => copy(
+      `${count} measurement${count === 1 ? '' : 's'} selected`,
+      count === 1 ? '1 medición seleccionada' : `${count} mediciones seleccionadas`
+    );
+    const referenceGroups = (count: number) => copy(
+      `${count} reference group${count === 1 ? '' : 's'}`,
+      `${count} grupo${count === 1 ? '' : 's'} de referencia`
+    );
+    const measurementIssue = (validation: ClientValidation) => {
+      const first = validation.errors[0];
+      return first ? `${first.variable}: ${translateText(first.message, interfaceLanguage)}` : null;
+    };
+
+    if (usingImportedDataset) {
+      const importedMeasurements = importedDataset ? importedAnalysisVariables(importedDataset).length : 0;
+      return [{
+        id: 'imported',
+        title: canRunImported ? ready : copy('Import Dataset', 'Importar conjunto de datos'),
+        detail: `${measurements(importedMeasurements)} · ${referenceGroups(importedDataset?.groups.length ?? 0)}`,
+        label: loading ? processing : run,
+        issue: importedRunIssue ? translateText(importedRunIssue, interfaceLanguage) : null,
+        ready: canRunImported,
+        busy: activeAnalysisTask === 'dfa',
+        onRun: runImportedAnalysis
+      }];
+    }
+
+    if (isFreeTier) return [{
+      id: 'demo',
+      title: translateKey('tiers.module_test_case', interfaceLanguage),
+      detail: selectedModuleRecord?.title ?? moduleShortTitle(selectedModule),
+      label: activeAnalysisTask === 'module_test' ? processing : translateKey('tiers.run_module_test_case', interfaceLanguage),
+      ready: capabilities.module_test_cases,
+      busy: activeAnalysisTask === 'module_test',
+      onRun: runModuleTestCase
+    }];
+
+    const postcranial = selectedModule === 'postcranial_stature';
+    const method = selectedGroups.size === 2 ? 'DFA' : selectedGroups.size >= 3 ? 'CVA' : '';
+    const dfaIssue = !capabilities.arbitrary_analysis ? unavailable
+      : metadataLoading && !canRunDfa ? loadingSetup
+      : measurementIssue(clientValidation)
+        ?? (selectedVariableCount < minimumDfaVariables
+          ? transformationMode === 'shape'
+            ? copy('Select at least two measurements for Shape.', 'Seleccione al menos dos mediciones para el análisis de forma.')
+            : classifyCase
+              ? copy('Enter and select at least one measurement.', 'Introduzca y seleccione al menos una medición.')
+              : copy('Select at least one measurement.', 'Seleccione al menos una medición.')
+          : null)
+        ?? (!hasCustomReferenceAnalysis && selectedGroups.size < minimumGroupCount
+          ? copy(`Select at least ${minimumGroupCount} reference groups.`, `Seleccione al menos ${minimumGroupCount} grupos de referencia.`)
+          : null);
+    const counts = hasCustomReferenceAnalysis
+      ? `${measurements(customReferenceRunState.variables.length)} · ${referenceGroups(customReferenceRunState.groups.length)}`
+      : `${measurements(selectedVariableCount)} · ${referenceGroups(selectedGroups.size)}`;
+    const classification: WorkflowRunAction = {
+      id: 'classification',
+      title: postcranial ? copy('Postcranial classification', 'Clasificación postcraneal')
+        : canRunDfa ? ready : copy('Analysis', 'Análisis'),
+      detail: counts,
+      issue: dfaIssue,
+      label: activeAnalysisTask === 'dfa'
+        ? postcranial && method ? copy(`Running ${method}…`, `Ejecutando ${method}…`) : processing
+        : postcranial
+          ? method ? copy(`Run Postcranial ${method}`, `Ejecutar ${method} postcraneal`)
+            : copy('Run Postcranial Analysis', 'Ejecutar análisis postcraneal')
+          : run,
+      ready: canRunDfa,
+      busy: activeAnalysisTask === 'dfa',
+      onRun: runDfaAnalysis
+    };
+    if (!postcranial) return [classification];
+
+    const statureSource = STATURE_REFERENCE_OPTIONS.find((option) => option.value === statureReference)?.label ?? statureReference;
+    const statureGroup = resolvedStatureSelection.group === 'Any' ? copy('Any group', 'Cualquier grupo') : resolvedStatureSelection.label;
+    const statureIssue = !capabilities.arbitrary_analysis ? unavailable
+      : metadataLoading && !canRunStature ? loadingSetup
+      : measurementIssue(statureClientValidation)
+        ?? (selectedStatureVariableCount < 1
+          ? copy('Enter and select a stature-compatible measurement.', 'Introduzca y seleccione una medición compatible con la estatura.')
+          : null)
+        ?? (resolvedStatureSelection.ready ? null : translateText(resolvedStatureSelection.note, interfaceLanguage));
+    return [classification, {
+      id: 'stature',
+      title: copy('Stature', 'Estatura'),
+      detail: `${statureSource} · ${statureGroup} · ${measurements(selectedStatureVariableCount)}`,
+      issue: statureIssue,
+      label: activeAnalysisTask === 'stature' ? copy('Estimating…', 'Estimando…') : copy('Estimate Stature', 'Estimar estatura'),
+      ready: canRunStature,
+      busy: activeAnalysisTask === 'stature',
+      onRun: runStatureAnalysis
+    }];
+  }
+
   return (
-    <div className={`app-shell${wideTableScreen ? ' wide-table-app-shell' : ''}`}>
+    <div className={`app-shell${wideTableScreen ? ' wide-table-app-shell' : ''}${!inImportDataset ? ' has-workflow-run-bar' : ''}`}>
       {accessibilityAnnouncement && (
         <div
           key={accessibilityAnnouncement.id}
@@ -1336,7 +1744,7 @@ ${preview.comments}` : '');
           {accessibilityAnnouncement.text}
         </div>
       )}
-      <header className="app-header">
+      <header className="app-header compact-workflow-header">
         <button
           type="button"
           className="brand-lockup brand-home-button"
@@ -1348,13 +1756,6 @@ ${preview.comments}` : '');
           <span className="app-brand-title">FORDISC 4.0</span>
         </button>
         <div className="header-actions">
-          <label className="header-language-control">
-            <span>Language</span>
-            <select value={interfaceLanguage} onChange={(event) => setInterfaceLanguage(event.target.value as InterfaceLanguage)}>
-              <option value="en">English</option>
-              <option value="es">Español</option>
-            </select>
-          </label>
           {capabilities.case_files && (
             <>
               <label className="case-id-control">
@@ -1362,38 +1763,33 @@ ${preview.comments}` : '');
                 <input value={caseId} onChange={(event) => setCaseId(event.target.value)} placeholder="Optional" />
               </label>
               <button className="secondary header-button" onClick={startNewCase}>New case</button>
-              <button className="secondary header-button" onClick={saveCurrentCase}>Save current case</button>
-              <button className="secondary header-button" onClick={openSavedCase}>Open saved case</button>
               <input ref={caseFileInputRef} type="file" accept=".fd4case,.fordisc4,.json" className="hidden-file-input" onChange={(event) => handleSavedCaseFile(event.target.files?.[0] ?? null)} />
             </>
           )}
-          {capabilities.fd3_case_import && (
-            <>
-              <button className="secondary header-button" onClick={openFd3CaseFile}>Open FD3 Case</button>
-              <input ref={fd3CaseFileInputRef} type="file" multiple accept=".adt,.adm,.csv,.txt,.dbf,.db" className="hidden-file-input" onChange={(event) => handleFd3CaseFiles(event.target.files)} />
-            </>
+          {!usingImportedDataset && capabilities.fd3_case_import && (
+            <input ref={fd3CaseFileInputRef} type="file" multiple accept=".adt,.adm,.csv,.txt,.dbf,.db" className="hidden-file-input" onChange={(event) => handleFd3CaseFiles(event.target.files)} />
           )}
-          {capabilities.manual_data_entry && capabilities.module_test_cases && (
-            <button className="secondary header-button" onClick={loadValidationExample}>Open Demo Case</button>
+          <OpenCaseMenu
+            language={interfaceLanguage}
+            onOpenSavedCase={capabilities.case_files ? openSavedCase : undefined}
+            onOpenFd3Case={!usingImportedDataset && capabilities.fd3_case_import ? openFd3CaseFile : undefined}
+            onOpenDemoCase={!usingImportedDataset && capabilities.manual_data_entry && capabilities.module_test_cases ? loadValidationExample : undefined}
+          />
+          {capabilities.case_files && (
+            <button
+              className="secondary header-button"
+              onClick={saveCurrentCase}
+              aria-label={translateKey('app.save_current_case', interfaceLanguage)}
+              title={translateKey('app.save_current_case', interfaceLanguage)}
+            >{interfaceLanguage === 'es' ? 'Guardar' : 'Save'}</button>
           )}
-          {isFreeTier ? (
-            <button className="primary header-button" onClick={runModuleTestCase} disabled={loading} aria-busy={loading}>
-              {activeAnalysisTask === 'module_test' ? 'Processing…' : 'Run Demo Case'}
-            </button>
-          ) : selectedModule === 'postcranial_stature' ? (
-            <div className="header-analysis-actions" aria-label="Postcranial analysis actions">
-              <button className="primary header-button" onClick={runDfaAnalysis} disabled={!canRunDfa} aria-busy={activeAnalysisTask === 'dfa'}>
-                {activeAnalysisTask === 'dfa' ? 'Running DFA…' : 'Run Postcranial DFA'}
-              </button>
-              <button className="primary header-button" onClick={runStatureAnalysis} disabled={!canRunStature} aria-busy={activeAnalysisTask === 'stature'}>
-                {activeAnalysisTask === 'stature' ? 'Estimating…' : 'Estimate Stature'}
-              </button>
-            </div>
-          ) : (
-            <button className="primary header-button" onClick={runDfaAnalysis} disabled={!canRunDfa} aria-busy={activeAnalysisTask === 'dfa'}>
-              {activeAnalysisTask === 'dfa' ? 'Processing…' : 'Run Analysis'}
-            </button>
-          )}
+          <label className="header-language-control">
+            <span className="sr-only">Language</span>
+            <select value={interfaceLanguage} onChange={(event) => setInterfaceLanguage(event.target.value as InterfaceLanguage)}>
+              <option value="en">English</option>
+              <option value="es">Español</option>
+            </select>
+          </label>
         </div>
       </header>
 
@@ -1404,7 +1800,7 @@ ${preview.comments}` : '');
             <strong>{activeAnalysisTask === 'stature' ? 'Estimating stature…' : 'Processing analysis…'}</strong>
             <span>{activeAnalysisTask === 'stature'
               ? 'Evaluating the selected stature reference sample and equations.'
-              : selectedModule === 'cranial_howells_dfa' && selectedGroups.size >= 40
+              : !usingImportedDataset && selectedModule === 'cranial_howells_dfa' && selectedGroups.size >= 40
                 ? 'Large Howells comparisons may take longer than smaller analyses. Keep this window open while FORDISC processes the analysis.'
                 : 'Running FORDISC calculations.'}</span>
           </div>
@@ -1416,13 +1812,22 @@ ${preview.comments}` : '');
         {modules.map((module) => (
           <button
             key={module.id}
-            className={`module-card ${selectedModule === module.id ? 'active' : ''}`}
-            aria-current={selectedModule === module.id ? 'page' : undefined}
+            className={`module-card ${!usingImportedDataset && selectedModule === module.id ? 'active' : ''}`}
+            aria-current={!usingImportedDataset && selectedModule === module.id ? 'page' : undefined}
             onClick={() => changeModule(module.id)}
           >
             <strong>{module.title}</strong>
           </button>
         ))}
+        {canImportDataset && importedDataset && (
+          <button
+            className={`module-card ${usingImportedDataset ? 'active' : ''}`}
+            aria-current={usingImportedDataset ? 'page' : undefined}
+            onClick={() => switchToDatasetWorkspace(usingImportedDataset ? activeScreen : previousDatasetScreen.current)}
+          >
+            <strong>Imported dataset</strong>
+          </button>
+        )}
       </aside>
 
       <main id="main-workspace" ref={mainWorkspaceRef} tabIndex={-1} className={`workspace${wideTableScreen ? ' wide-results-workspace' : ''}`}>
@@ -1430,10 +1835,13 @@ ${preview.comments}` : '');
           {Array.from(new Set([
             ...(workflow?.navigation_order ?? SCREEN_ORDER).filter((screenId) => screenId !== 'help' && screenId !== 'reference_group_world_map'),
             ...(importDataEnabled ? ['import_data'] : []),
+            ...(canImportDataset ? ['import_dataset'] : []),
             'help',
             'reference_group_world_map'
           ]))
-            .filter((screenId) => SCREEN_ORDER.includes(screenId) && capabilities.screens.includes(screenId))
+            .filter((screenId) => SCREEN_ORDER.includes(screenId) && capabilities.screens.includes(screenId)
+              && (screenId !== 'import_dataset' || canImportDataset)
+              && (!usingImportedDataset || screenId !== 'reference_group_world_map'))
             .map((screenId) => {
               return (
                 <button
@@ -1441,7 +1849,7 @@ ${preview.comments}` : '');
                   key={screenId}
                   className={activeScreen === screenId ? 'active' : ''}
                   aria-current={activeScreen === screenId ? 'page' : undefined}
-                  onClick={() => setActiveScreen(screenId)}
+                  onClick={() => screenId === 'import_dataset' ? openDatasetWorkspace() : setActiveScreen(screenId)}
                 >
                   {localizedScreenTitle(screenId, interfaceLanguage)}
                 </button>
@@ -1453,16 +1861,27 @@ ${preview.comments}` : '');
           {activeScreen !== 'start_case_setup' && (
             <div className="screen-heading">
               <div>
-                <p className="eyebrow">{activeScreen === 'reference_group_world_map' ? 'Howells' : (selectedModuleRecord?.title ?? selectedModule)}</p>
+                {!inImportDataset && (usingImportedDataset
+                  ? <p className="eyebrow" data-i18n-skip="true">{importedDataset.source.name}</p>
+                  : <p className="eyebrow">{activeScreen === 'reference_group_world_map' ? 'Howells' : (selectedModuleRecord?.title ?? selectedModule)}</p>)}
                 <h2 id="active-screen-heading" ref={activeScreenHeadingRef} tabIndex={-1} data-i18n-skip="true">{localizedScreenTitle(activeScreen, interfaceLanguage)}</h2>
               </div>
-              {metadataLoading && <span className="inline-status-text">Loading…</span>}
+              {!usingImportedDataset && metadataLoading && <span className="inline-status-text">Loading…</span>}
             </div>
           )}
 
+          {usingImportedDataset && importedRunIssue && inImportDataset && (
+            <div className="warning-panel imported-run-issue" id={IMPORTED_RUN_ISSUE_ID} role="status">{importedRunIssue}</div>
+          )}
+          {usingImportedDataset && importedResultIsStale && ['extended_results', 'graph', 'export_report'].includes(activeScreen) && (
+            <div className="action-status" role="status">Run Analysis with the current settings to update this output.</div>
+          )}
+          {!canImportDataset && (Boolean(unavailableImportForSave.current) || runLogEntries.some(isImportedRun)) && (
+            <div className="action-status" role="status">This case contains Import Dataset data or runs. They are retained in saved copies and can be opened when Import Dataset is available.</div>
+          )}
 
-          {capabilities.fd3_case_import && legacyCaseStatus && <div className="action-status legacy-case-status">{legacyCaseStatus}</div>}
-          {capabilities.fd3_case_import && legacyCasePreview && (
+          {!usingImportedDataset && capabilities.fd3_case_import && legacyCaseStatus && <div className="action-status legacy-case-status">{legacyCaseStatus}</div>}
+          {!usingImportedDataset && capabilities.fd3_case_import && legacyCasePreview && (
             <LegacyFd3CasePreviewPanel
               preview={legacyCasePreview}
               modules={modules}
@@ -1471,11 +1890,17 @@ ${preview.comments}` : '');
             />
           )}
 
-          {isFullTier && activeScreen === 'start_case_setup' && (
+          {!usingImportedDataset && isFullTier && activeScreen === 'start_case_setup' && (
             <StartScreen workflow={workflow} selectedModule={selectedModule} caseId={caseId} onBegin={() => setActiveScreen('measurement_entry')} />
           )}
 
-          {capabilities.manual_data_entry && activeScreen === 'measurement_entry' && (
+          {usingImportedDataset && capabilities.manual_data_entry && activeScreen === 'measurement_entry' && (
+            importedDataset
+              ? <ImportedMeasurementEntry state={importedDataset} onChange={updateImportedDataset} busy={loading} />
+              : <EmptyPanel title="Import a dataset" message="Open a dataset to enter unknown measurements." />
+          )}
+
+          {!usingImportedDataset && capabilities.manual_data_entry && activeScreen === 'measurement_entry' && (
             <div className="stack">
               {analysisOptions && (
                 <CompactReferenceGroupPanel
@@ -1486,6 +1911,7 @@ ${preview.comments}` : '');
                   onApplyPreset={applyGroupPreset}
                   onClearGroups={() => setSelectedGroups(new Set())}
                   module={selectedModule}
+                  hasAnalysisOptions={capabilities.analysis_options}
                 />
               )}
               {isStudentTier && selectedModule === 'postcranial_stature' && analysisOptions && (
@@ -1499,7 +1925,7 @@ ${preview.comments}` : '');
                   statureLevel={statureLevel}
                   onStatureLevelChange={setStatureLevel}
                   statureReference={statureReference}
-                  onStatureReferenceChange={setStatureReference}
+                  onStatureReferenceChange={changeStatureReference}
                   statureGroupMode={statureGroupMode}
                   onStatureGroupModeChange={setStatureGroupMode}
                   statureManualGroup={statureManualGroup}
@@ -1535,35 +1961,33 @@ ${preview.comments}` : '');
                 onOpenOptions={() => setActiveScreen('analysis_options')}
                 module={selectedModule}
               />
-              {selectedModule !== 'postcranial_stature' && (
-                <section className="panel measurement-run-footer" aria-label="Run analysis at the end of Measurement Entry">
-                  <button className="primary" onClick={runDfaAnalysis} disabled={!canRunDfa} aria-busy={activeAnalysisTask === 'dfa'}>
-                    {activeAnalysisTask === 'dfa' ? 'Processing…' : 'Run Analysis'}
-                  </button>
-                </section>
-              )}
-              {selectedModule === 'postcranial_stature' && (
-                <PostcranialAnalysisPanel
-                  selectedVariableCount={selectedVariableCount}
-                  selectedStatureVariableCount={selectedStatureVariableCount}
-                  selectedGroupCount={selectedGroups.size}
-                  minimumGroupCount={minimumGroupCount}
-                  canRunDfa={canRunDfa}
-                  canRunStature={canRunStature}
-                  loading={loading}
-                  activeTask={activeAnalysisTask}
-                  statureSelection={resolvedStatureSelection}
-                  dfaValidation={clientValidation}
-                  statureValidation={statureClientValidation}
-                  onRunDfa={runDfaAnalysis}
-                  onRunStature={runStatureAnalysis}
-                  onOpenOptions={capabilities.analysis_options ? () => setActiveScreen('analysis_options') : undefined}
-                />
-              )}
             </div>
           )}
 
-          {capabilities.analysis_options && activeScreen === 'analysis_options' && analysisOptions && (
+          {usingImportedDataset && capabilities.analysis_options && activeScreen === 'analysis_options' && (
+            importedDataset
+              ? <ImportedAnalysisOptions
+                  state={importedDataset}
+                  onChange={updateImportedDataset}
+                  busy={loading}
+                  viewMode={viewMode}
+                  onViewModeChange={setViewMode}
+                  sortGroupsMode={sortGroupsMode}
+                  onSortGroupsModeChange={setSortGroupsMode}
+                  classificationMatrixMode={classificationMatrixMode}
+                  onClassificationMatrixModeChange={setClassificationMatrixMode}
+                  typicalityDisplay={typicalityDisplay}
+                  onToggleTypicalityDisplay={toggleTypicalityDisplay}
+                  exclusionActions={<OptionsOutlierExcludeControl result={displayResult} excludeIdsText={workspaceExcludeIds} onExcludeIdsTextChange={setWorkspaceExcludeIds} />}
+                  additionalControls={
+                    <ExtendedResultsDisplayControls outputSections={outputSections} onToggleOutputSection={toggleOutputSection}
+                      selectedGroupCount={importedDataset.groups.length} showStature={false} />
+                  }
+                />
+              : <EmptyPanel title="Import a dataset" message="Open a dataset to set its analysis options." />
+          )}
+
+          {!usingImportedDataset && capabilities.analysis_options && activeScreen === 'analysis_options' && analysisOptions && (
             <OptionsScreen
               analysisOptions={analysisOptions}
               checkMeasurementErrors={checkMeasurementErrors}
@@ -1590,7 +2014,7 @@ ${preview.comments}` : '');
               statureIncludeBirthyearMissing={statureIncludeBirthyearMissing}
               onStatureIncludeBirthyearMissingChange={setStatureIncludeBirthyearMissing}
               statureReference={statureReference}
-              onStatureReferenceChange={setStatureReference}
+              onStatureReferenceChange={changeStatureReference}
               statureGroupMode={statureGroupMode}
               onStatureGroupModeChange={setStatureGroupMode}
               statureManualGroup={statureManualGroup}
@@ -1600,6 +2024,9 @@ ${preview.comments}` : '');
               statureUnits={statureUnits}
               onStatureUnitsChange={setStatureUnits}
               result={displayResult}
+              selectedGroupCount={selectedGroups.size}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
               sortGroupsMode={sortGroupsMode}
               onSortGroupsModeChange={setSortGroupsMode}
               transformationMode={transformationMode}
@@ -1642,13 +2069,15 @@ ${preview.comments}` : '');
             ) : (
               <ResultsScreen
                 result={displayResult}
-                apiError={apiError}
-                onRun={isFreeTier ? runModuleTestCase : runDfaAnalysis}
+                apiError={usingImportedDataset ? importedApiError : apiError}
+                onRun={usingImportedDataset ? runImportedAnalysis : isFreeTier ? runModuleTestCase : runDfaAnalysis}
                 loading={loading}
                 activeTask={activeAnalysisTask}
-                canRun={isFreeTier ? !loading : canRunDfa}
-                validation={clientValidation}
-                postcranialActions={!isFreeTier && selectedModule === 'postcranial_stature' ? {
+                canRun={usingImportedDataset ? canRunImported : isFreeTier ? !loading : canRunDfa}
+                validation={usingImportedDataset ? EMPTY_CLIENT_VALIDATION : clientValidation}
+                imported={usingImportedDataset}
+                importedRunIssue={usingImportedDataset ? importedRunIssue : null}
+                postcranialActions={!usingImportedDataset && !isFreeTier && selectedModule === 'postcranial_stature' ? {
                   onRunDfa: runDfaAnalysis,
                   onRunStature: runStatureAnalysis,
                   canRunDfa,
@@ -1662,29 +2091,42 @@ ${preview.comments}` : '');
                   onOpenOptions: capabilities.analysis_options ? () => setActiveScreen('analysis_options') : undefined
                 } : undefined}
                 onOpenMeasurements={capabilities.manual_data_entry ? () => setActiveScreen('measurement_entry') : undefined}
-                onOpenGroups={capabilities.manual_data_entry ? () => setActiveScreen('measurement_entry') : undefined}
-                groupActionLabel="Analysis setup"
+                onOpenGroups={usingImportedDataset ? openDatasetWorkspace : capabilities.manual_data_entry ? () => setActiveScreen('measurement_entry') : undefined}
+                groupActionLabel={usingImportedDataset ? 'Import Dataset' : 'Analysis setup'}
                 showOutlierActions={capabilities.outlier_exclusion}
-                resultIsStale={resultIsStale}
-                lastRunAt={lastRunAt}
-                checkMeasurementErrors={checkMeasurementErrors}
-                excludeIdsText={excludeIdsText}
-                onExcludeIdsTextChange={setExcludeIdsText}
+                resultIsStale={usingImportedDataset ? importedResultIsStale : resultIsStale}
+                lastRunAt={usingImportedDataset ? importedLastRunAt : lastRunAt}
+                checkMeasurementErrors={!usingImportedDataset && checkMeasurementErrors}
+                excludeIdsText={workspaceExcludeIds}
+                onExcludeIdsTextChange={setWorkspaceExcludeIds}
                 sortGroupsMode={sortGroupsMode}
                 classificationMatrixMode={classificationMatrixMode}
                 typicalityDisplay={typicalityDisplay}
                 statureUnits={statureUnits}
-                classifyCase={classifyCase}
+                classifyCase={workspaceClassifyCase}
               />
             )
           )}
 
           {capabilities.extended_results && activeScreen === 'extended_results' && (
-            <ExtendedResultsScreen result={displayResult} excludeIdsText={excludeIdsText} onExcludeIdsTextChange={setExcludeIdsText} outputSections={outputSections} classificationMatrixMode={classificationMatrixMode} typicalityDisplay={typicalityDisplay} statureUnits={statureUnits} />
+            <ExtendedResultsScreen result={displayResult} excludeIdsText={workspaceExcludeIds} onExcludeIdsTextChange={setWorkspaceExcludeIds} outputSections={outputSections} classificationMatrixMode={classificationMatrixMode} typicalityDisplay={typicalityDisplay} statureUnits={statureUnits} matchFd3AxisDirection={matchFd3AxisDirection} />
           )}
 
           {activeScreen === 'graph' && (
-            <GraphScreen result={displayResult} module={selectedModule} allowDownload={capabilities.report_export} statureUnits={statureUnits} />
+            <GraphScreen result={displayResult} module={selectedModule} allowDownload={capabilities.report_export} statureUnits={statureUnits} viewMode={viewMode} matchFd3AxisDirection={matchFd3AxisDirection} onMatchFd3AxisDirectionChange={setMatchFd3AxisDirection} />
+          )}
+
+          {inImportDataset && (
+            <ImportDatasetScreen
+              state={importedDataset}
+              onChange={updateImportedDataset}
+              busy={loading}
+              onRun={runImportedAnalysis}
+              runIssue={importedRunIssue}
+              problem={importedProblem}
+              runError={importedApiError?.message}
+              onOpenMeasurements={openImportedMeasurements}
+            />
           )}
 
           {capabilities.custom_reference && activeScreen === 'import_data' && (
@@ -1705,7 +2147,7 @@ ${preview.comments}` : '');
             <HelpScreen document={helpDocument} loading={helpLoading} error={helpError} />
           )}
 
-          {capabilities.reference_group_map && activeScreen === 'reference_group_world_map' && (
+          {!usingImportedDataset && capabilities.reference_group_map && activeScreen === 'reference_group_world_map' && (
             <ReferenceGroupWorldMap language={interfaceLanguage} />
           )}
 
@@ -1714,10 +2156,17 @@ ${preview.comments}` : '');
           )}
 
           {capabilities.report_export && activeScreen === 'export_report' && (
-            <ExportScreen interfaceLanguage={interfaceLanguage} result={displayResult} selectedModule={selectedModule} caseId={caseId} runLogEntries={displayRunLogEntries} analystName={reportAnalystName} onAnalystNameChange={setReportAnalystName} sortGroupsMode={sortGroupsMode} classificationMatrixMode={classificationMatrixMode} typicalityDisplay={typicalityDisplay} statureUnits={statureUnits} transformationMode={transformationMode} stepwiseMode={stepwiseMode} stepwiseMinVariables={stepwiseMinVariables} stepwiseMaxVariables={stepwiseMaxVariables} stepwiseThreshold={stepwiseThreshold} stepwiseTurbo={stepwiseTurbo} stepwiseWeighting={stepwiseWeighting} classifyOnlyIfTypF={classifyOnlyIfTypF} classifyOnlyIfTypFThreshold={classifyOnlyIfTypFThreshold} classifyCase={classifyCase} classificationRateMode={classificationRateMode} checkMeasurementErrors={checkMeasurementErrors} outlierDetectionThreshold={outlierDetectionThreshold} nearestNeighborCount={nearestNeighborCount} excludeIdsText={excludeIdsText} />
+            <ExportScreen
+              interfaceLanguage={interfaceLanguage} result={displayResult} selectedModule={selectedModule}
+              caseId={caseId} runLogEntries={displayRunLogEntries} analystName={reportAnalystName}
+              onAnalystNameChange={setReportAnalystName} sortGroupsMode={sortGroupsMode}
+              classificationMatrixMode={classificationMatrixMode} typicalityDisplay={typicalityDisplay} statureUnits={statureUnits}
+              resultIsStale={usingImportedDataset ? importedResultIsStale : resultIsStale} viewMode={viewMode} matchFd3AxisDirection={matchFd3AxisDirection}
+            />
           )}
         </section>
       </main>
+      {!inImportDataset && <WorkflowRunBar actions={getWorkflowRunActions()} language={interfaceLanguage} loading={loading} />}
     </div>
   );
 }
@@ -1729,6 +2178,50 @@ function isModuleId(value: unknown): value is ModuleId {
 
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => String(item)).filter((item) => item.trim() !== '') : [];
+}
+
+function readSavedImportedCase(value: unknown) {
+  if (value == null) return null;
+  const saved = value as {
+    state?: unknown;
+    active?: unknown;
+    result?: unknown;
+    previous_result?: unknown;
+    last_run_at?: unknown;
+    display?: Partial<RunLogDisplaySettings> & { outputSections?: Partial<OutputSectionSettings> };
+  };
+  const state = restoreImportedDatasetState(saved.state);
+  if (!state) throw new Error('The imported dataset in this case file could not be read.');
+  const result = normalizeSavedAnalyzeResponse(saved.result ?? saved.previous_result);
+  const resultSource = result?.result.imported_dataset;
+  const validResult = result?.ok && result.operation === 'imported_dataset_dfa'
+    && resultSource?.name === state.source.name
+    && (!state.source.id || !resultSource.source_id || resultSource.source_id === state.source.id)
+    && Array.isArray(result.result.groups) && Array.isArray(result.result.variables_used)
+    && Boolean(result.result.classification) && Boolean(result.result.extended_results);
+  const display = saved.display;
+  const outputSections = { ...DEFAULT_OUTPUT_SECTIONS };
+  for (const key of Object.keys(outputSections) as Array<keyof OutputSectionSettings>) {
+    const setting = display?.outputSections?.[key];
+    if (typeof setting === 'boolean') outputSections[key] = setting;
+  }
+  return {
+    state,
+    active: saved.active === true,
+    result: validResult ? result : null,
+    resultIsStale: saved.result == null && saved.previous_result != null,
+    lastRunAt: typeof saved.last_run_at === 'string' ? saved.last_run_at : null,
+    display: {
+      sortGroupsMode: display?.sortGroupsMode === 'group_name' ? 'group_name' as const : 'distance' as const,
+      classificationMatrixMode: display?.classificationMatrixMode === 'percentages' ? 'percentages' as const : 'counts' as const,
+      typicalityDisplay: {
+        f: display?.typicalityDisplay?.f !== false,
+        chi: display?.typicalityDisplay?.chi !== false,
+        ranked: display?.typicalityDisplay?.ranked !== false
+      },
+      outputSections
+    }
+  };
 }
 
 function normalizeSavedCaseModuleStates(parsed: any, fallbackModule: ModuleId, fallbackVariables: string[], fallbackGroups: string[], fallbackClassifyCase: boolean, fallbackRateMode: ClassificationRateMode): Partial<Record<ModuleId, CaseModuleState>> {
@@ -1754,6 +2247,11 @@ function normalizeSavedCaseModuleStates(parsed: any, fallbackModule: ModuleId, f
       classify_case: fallbackClassifyCase,
       classification_rate_estimation: fallbackRateMode
     };
+  }
+  // Older cases could save mandibular checks that the FDB fit ignored.
+  const fdbState = next.cranial_fdb_dfa;
+  if (fdbState && parsed?.supports_fdb_mandibular_selection !== true) {
+    fdbState.selected_variables = fdbState.selected_variables.filter((name) => !CRANIAL_FDB_MANDIBULAR.has(name.toUpperCase()));
   }
   return next;
 }
@@ -1798,6 +2296,7 @@ function compactRunLogOutliers(outliers: Record<string, any> | undefined) {
   return {
     detected_count: outliers.detected_count,
     excluded_count: outliers.excluded_count,
+    excluded_ids: Array.isArray(outliers.excluded_ids) ? outliers.excluded_ids.slice() : undefined,
     detection_threshold: outliers.detection_threshold,
     warning: outliers.warning
   };
@@ -1818,13 +2317,20 @@ function buildResultsPageSnapshot(response: AnalyzeResponse): AnalyzeResponse {
     relationship: Array.isArray(result.relationship) ? cloneRunLogData(result.relationship) : [],
     measurement_checks: Array.isArray(result.measurement_checks) ? cloneRunLogData(result.measurement_checks.slice(0, 25)) : [],
     model_summary: cloneRunLogData(result.model_summary),
+    reference_dataset: cloneRunLogData(result.reference_dataset),
+    variables_requested: Array.isArray(result.variables_requested) ? result.variables_requested.slice() : undefined,
     variables_used: Array.isArray(result.variables_used) ? result.variables_used.slice() : [],
     groups: Array.isArray(result.groups) ? result.groups.slice() : [],
+    n_by_group: cloneRunLogData(result.n_by_group),
     group_selection: result.group_selection ? {
       resolved_groups: Array.isArray(result.group_selection.resolved_groups) ? result.group_selection.resolved_groups.slice() : []
     } : undefined,
     custom_reference: cloneRunLogData(result.custom_reference),
+    imported_dataset: cloneRunLogData(result.imported_dataset),
+    classify_case: result.classify_case,
+    classification_rate_estimation: result.classification_rate_estimation,
     transformation: result.transformation,
+    shape_details: cloneRunLogData(result.shape_details),
     stepwise: compactRunLogStepwise(result.stepwise ?? extended.stepwise),
     best_estimate: cloneRunLogData(result.best_estimate),
     top_results: Array.isArray(result.top_results) ? cloneRunLogData(result.top_results.slice(0, 25)) : undefined,
@@ -1850,7 +2356,7 @@ function buildResultsPageSnapshot(response: AnalyzeResponse): AnalyzeResponse {
 
 function buildRunLogEntry(result: AnalyzeResponse, context: {
   timestamp: string;
-  module: ModuleId;
+  module: ModuleId | 'imported_dataset';
   caseId: string;
   stepwiseMode: StepwiseMode;
   variables: string[];
@@ -1859,6 +2365,9 @@ function buildRunLogEntry(result: AnalyzeResponse, context: {
   classificationMatrixMode: ClassificationMatrixMode;
   typicalityDisplay: TypicalityDisplaySettings;
   statureUnits: StatureUnits;
+  viewMode: ViewMode;
+  matchFd3AxisDirection?: boolean;
+  analysisSettings?: CaseReportRunSettings;
 }): RunLogEntry {
   const snapshot = buildResultsPageSnapshot(result);
   const snapshotResult = snapshot.result ?? {};
@@ -1875,9 +2384,11 @@ function buildRunLogEntry(result: AnalyzeResponse, context: {
       sortGroupsMode: context.sortGroupsMode,
       classificationMatrixMode: context.classificationMatrixMode,
       typicalityDisplay: { ...context.typicalityDisplay },
-      statureUnits: context.statureUnits
+      statureUnits: context.statureUnits,
+      viewMode: context.viewMode
     },
-    graphSnapshots: buildRunLogGraphSnapshots(analyzeResponseForDisplay(result) ?? result, context.statureUnits)
+    analysisSettings: context.analysisSettings,
+    graphSnapshots: buildRunLogGraphSnapshots(analyzeResponseForDisplay(result) ?? result, context.statureUnits, context.viewMode, context.matchFd3AxisDirection)
   };
 }
 
@@ -1899,11 +2410,21 @@ function normalizeSavedGraphSnapshots(value: any): CaseReportGraphSnapshot[] {
     .map((snapshot: any): CaseReportGraphSnapshot | null => {
       const title = String(snapshot?.title ?? '').trim();
       const fileName = String(snapshot?.fileName ?? snapshot?.file_name ?? '').trim();
-      const content = String(snapshot?.content ?? '').trim();
-      if (!title || !fileName || !content || !content.includes('<svg')) return null;
+      const content = typeof snapshot?.content === 'string' ? sanitizeReportGraphSvg(snapshot.content) : null;
+      if (!title || !fileName || !content) return null;
       return { title, fileName, content };
     })
     .filter((snapshot): snapshot is CaseReportGraphSnapshot => Boolean(snapshot));
+}
+
+function normalizeCaseReportRunSettings(value: any): CaseReportRunSettings | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  return {
+    measurementChecking: typeof value.measurementChecking === 'boolean' ? value.measurementChecking : undefined,
+    outlierThreshold: Number.isFinite(value.outlierThreshold) ? value.outlierThreshold : undefined,
+    nearestNeighbors: Number.isInteger(value.nearestNeighbors) ? value.nearestNeighbors : undefined,
+    excludedIds: Array.isArray(value.excludedIds) ? stringArray(value.excludedIds) : undefined
+  };
 }
 
 function normalizeSavedRunLogEntries(value: any, schemaVersion: number): RunLogEntry[] {
@@ -1919,7 +2440,8 @@ function normalizeSavedRunLogEntries(value: any, schemaVersion: number): RunLogE
         chi: rawDisplay.typicalityDisplay?.chi !== false && rawDisplay.typicality_display?.chi !== false,
         ranked: rawDisplay.typicalityDisplay?.ranked !== false && rawDisplay.typicality_display?.ranked !== false
       },
-      statureUnits: rawDisplay.statureUnits === 'cm' || rawDisplay.stature_units === 'cm' ? 'cm' : 'in'
+      statureUnits: rawDisplay.statureUnits === 'cm' || rawDisplay.stature_units === 'cm' ? 'cm' : 'in',
+      viewMode: isViewMode(rawDisplay.viewMode) ? rawDisplay.viewMode : undefined
     };
     const hasLegacySummary = ['stepwise', 'variables', 'groups', 'classification', 'predicted', 'dSquared', 'posterior', 'typicalityF', 'accuracy']
       .some((key) => entry?.[key] !== undefined && entry?.[key] !== null && String(entry[key]).trim() !== '');
@@ -1930,6 +2452,7 @@ function normalizeSavedRunLogEntries(value: any, schemaVersion: number): RunLogE
       caseId: String(entry?.caseId ?? entry?.case_id ?? ''),
       resultSnapshot,
       displaySettings,
+      analysisSettings: normalizeCaseReportRunSettings(entry?.analysisSettings),
       graphSnapshots: normalizeSavedGraphSnapshots(entry?.graphSnapshots ?? entry?.graph_snapshots),
       legacySummary: !resultSnapshot && hasLegacySummary ? {
         stepwise: String(entry?.stepwise ?? ''),
@@ -1967,6 +2490,20 @@ function analysisGroupCount(response: AnalyzeResponse | null | undefined) {
   return analysisGroupNames(response).length;
 }
 
+function analysisMethodShort(groupCount: number) {
+  if (groupCount === 2) return 'DFA';
+  if (groupCount >= 3) return 'CVA';
+  return 'classification analysis';
+}
+
+function analysisResultGroupCount(result: Record<string, any> | null | undefined) {
+  if (!result) return 0;
+  const groups = result.group_selection?.resolved_groups ?? result.groups;
+  if (Array.isArray(groups) && groups.length) return new Set(groups.map((value: any) => String(value).trim()).filter(Boolean)).size;
+  if (Array.isArray(result.relationship)) return new Set(result.relationship.map((row: Record<string, any>) => String(row.group ?? '').trim()).filter(Boolean)).size;
+  return 0;
+}
+
 function RunLogPrintDocument({ runLogEntries, caseId }: { runLogEntries: RunLogEntry[]; caseId: string }) {
   return (
     <main className="run-log-print-document">
@@ -1991,7 +2528,7 @@ function RunLogPrintDocument({ runLogEntries, caseId }: { runLogEntries: RunLogE
             <article className={`run-log-results-entry run-log-print-entry${wideEntry ? ' run-log-print-wide-entry' : ''}`} key={entry.id}>
               <header className="run-log-entry-header">
                 <h4>RUN {entryIndex + 1} — {entry.timestamp || 'Timestamp unavailable'}</h4>
-                <span>{runLogModuleLabel(entry.module)} · Case ID: {entry.caseId || '—'}</span>
+                <span>{runLogModuleLabel(entry.module, entry.resultSnapshot)} · Case ID: {entry.caseId || '—'}</span>
               </header>
               {entry.resultSnapshot ? (
                 <ResultsPageContent
@@ -2098,7 +2635,10 @@ function LegacyRunLogSummaryView({ summary }: { summary: LegacyRunLogSummary }) 
   return <GenericTable title="Legacy Run Summary" rows={rows} />;
 }
 
-function runLogModuleLabel(module: string) {
+function runLogModuleLabel(module: string, response?: AnalyzeResponse) {
+  if (module === 'imported_dataset' || response?.operation === 'imported_dataset_dfa') {
+    return caseReportLaneLabel('imported_dataset', response);
+  }
   if (CASE_MODULE_IDS.includes(module as ModuleId)) return moduleShortTitle(module as ModuleId);
   return module ? humanize(module) : 'Analysis';
 }
@@ -2144,7 +2684,7 @@ function NotesRunLogScreen({ interfaceLanguage, caseNotes, onCaseNotesChange, ru
                 <article className="run-log-results-entry" key={entry.id}>
                   <header className="run-log-entry-header">
                     <h4>RUN {entryIndex + 1} — {entry.timestamp || 'Timestamp unavailable'}</h4>
-                    <span>{runLogModuleLabel(entry.module)} · Case ID: {entry.caseId || '—'}</span>
+                    <span>{runLogModuleLabel(entry.module, entry.resultSnapshot)} · Case ID: {entry.caseId || '—'}</span>
                   </header>
                   {entry.resultSnapshot ? (
                     <ResultsPageContent
@@ -2378,12 +2918,17 @@ function MeasurementScreen(props: {
       : `Use ${variable.variable}, ${variable.label}, in analysis`;
     const rangeLabel = translateKey('a11y.expected_range', props.interfaceLanguage);
     return (
-      <div className={`measurement-cell ${isCalculated ? 'cell-calculated' : ''} ${hasError ? 'cell-error' : hasWarning ? 'cell-warning' : ''} ${isExtreme ? 'cell-extreme-warning' : ''}`} key={variable.variable}>
+      <div
+        className={`measurement-cell ${isCalculated ? 'cell-calculated' : ''} ${hasError ? 'cell-error' : hasWarning ? 'cell-warning' : ''} ${isExtreme ? 'cell-extreme-warning' : ''}`}
+        key={variable.variable}
+        title={`${variable.variable}: ${variable.label} (${range})`}
+      >
         <div className="measurement-cell-top">
           <code>{variable.variable}</code>
           <label className="use-mini">
             <input
               type="checkbox"
+              tabIndex={-1}
               checked={props.includedVariables.has(variable.variable)}
               onChange={() => props.onToggleVariable(variable.variable)}
               aria-label={useMeasurementLabel}
@@ -2446,7 +2991,7 @@ function MeasurementScreen(props: {
   return (
     <div className="stack">
       <div className="toolbar sticky-toolbar app-toolbar">
-        <button className="secondary" onClick={props.onSelectAllVariables} title={props.classifyCase ? 'Select all entered measurements' : 'Select all available measurements for group-only analysis'}>Use all</button>
+        <button className="secondary" onClick={props.onSelectAllVariables} title={props.module === 'cranial_fdb_dfa' ? 'Select standard cranial measurements' : props.classifyCase ? 'Select all entered measurements' : 'Select all available measurements for group-only analysis'}>Use all</button>
         <button className="secondary" onClick={props.onClearSelectedVariables}>Use none</button>
         <button className="danger" onClick={props.onClearMeasurements}>Clear data</button>
         {props.selectionStatus && <div className="measurement-selection-status" role="status">{props.selectionStatus}</div>}
@@ -2478,53 +3023,130 @@ function CompactReferenceGroupPanel(props: {
   onClearGroups: () => void;
   onOpenExpanded?: () => void;
   module: ModuleId;
+  hasAnalysisOptions: boolean;
 }) {
   const selectableGroups = props.analysisOptions.groups.available_groups.filter((group) => group.selectable);
   const grouped = groupBy(selectableGroups, (group) => group.category || 'groups');
   const postcranial = props.module === 'postcranial_stature';
+  const selectedMethod = analysisMethodShort(props.selectedGroups.size);
   const displayPractitionerGroupLabels = props.module === 'cranial_international_dfa';
+  const howells = props.module === 'cranial_howells_dfa';
   const referenceCountLabel = translateKey('a11y.reference_count', props.interfaceLanguage);
+  const renderGroupChip = (group: GroupRecord, showLabel = true) => (
+    <label
+      key={group.id}
+      className={`compact-group-chip ${props.selectedGroups.has(group.id) ? 'selected' : ''}`}
+      title={showLabel ? undefined : group.label}
+    >
+      <input
+        type="checkbox"
+        checked={props.selectedGroups.has(group.id)}
+        onChange={() => props.onToggleGroup(group.id)}
+        aria-label={displayPractitionerGroupLabels
+          ? `${group.label}, ${referenceCountLabel} ${group.reference_count}`
+          : `${group.id}, ${group.label}, ${referenceCountLabel} ${group.reference_count}`}
+      />
+      {showLabel && <span>{displayPractitionerGroupLabels ? group.label : group.id}</span>}
+      <small aria-hidden="true">{group.reference_count}</small>
+      <span className="sr-only">{displayPractitionerGroupLabels ? '' : `${group.label}; `}{referenceCountLabel} {group.reference_count}</span>
+    </label>
+  );
+  const groupActions = (
+    <div className="compact-reference-actions">
+      {props.onOpenExpanded && <button className="secondary compact-action" onClick={props.onOpenExpanded}>Expanded selection</button>}
+      <button className="secondary compact-action" onClick={props.onClearGroups}>Clear groups</button>
+    </div>
+  );
+  const groupPresets = (
+    <div className="compact-reference-presets" aria-label="Reference group presets">
+      {props.analysisOptions.groups.default_group_sets.map((preset) => (
+        <button key={preset.id} className="compact-preset-button" onClick={() => props.onApplyPreset(preset.groups)}>
+          {preset.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (howells || displayPractitionerGroupLabels) {
+    const spanish = props.interfaceLanguage === 'es';
+    const selectedCount = props.selectedGroups.size;
+    const selectedCountLabel = spanish ? `${selectedCount} seleccionados` : `${selectedCount} selected`;
+    const selectedPreview = selectableGroups.filter((group) => props.selectedGroups.has(group.id)).slice(0, 4);
+    const hiddenCount = selectedCount - selectedPreview.length;
+    const openLabel = selectedCount
+      ? (spanish ? 'Editar grupos' : 'Edit groups')
+      : (spanish ? 'Elegir grupos de referencia' : 'Choose reference groups');
+    return (
+      <details className="panel compact-reference-panel compact-reference-disclosure" key={props.module}>
+        <summary className="compact-reference-summary">
+          <span className="compact-reference-summary-heading">
+            <strong>{translateKey('v111.reference_groups', props.interfaceLanguage)}</strong>
+            <span>{selectedCountLabel}</span>
+          </span>
+          {selectedPreview.length > 0 && (
+            <span className="compact-reference-preview">
+              {selectedPreview.map((group) => (
+                <span key={group.id} className="compact-reference-preview-chip" data-i18n-skip="true" title={group.label}>
+                  <span>{displayPractitionerGroupLabels ? group.label : group.id}</span>
+                  <small aria-hidden="true">{group.reference_count}</small>
+                </span>
+              ))}
+              {hiddenCount > 0 && (
+                <span className="compact-reference-preview-more">
+                  {spanish ? `+${hiddenCount} más` : `+${hiddenCount} more`}
+                </span>
+              )}
+            </span>
+          )}
+          <span className="compact-reference-disclosure-action">
+            <span className="compact-reference-expand-label">{openLabel}</span>
+            <span className="compact-reference-collapse-label">
+              {spanish ? 'Ocultar grupos' : 'Hide groups'}
+            </span>
+            <span className="compact-reference-chevron" aria-hidden="true" />
+          </span>
+        </summary>
+        <div className="compact-reference-disclosure-content">
+          <div className="compact-reference-disclosure-toolbar">
+            {groupPresets}
+            {groupActions}
+          </div>
+          <ReferenceGroupCards
+            regions={displayPractitionerGroupLabels
+              ? internationalReferenceRegions(selectableGroups, props.interfaceLanguage)
+              : Object.entries(grouped).map(([category, groups]) => ({ label: humanize(category), groups }))}
+            international={displayPractitionerGroupLabels}
+            language={props.interfaceLanguage}
+            renderChip={renderGroupChip}
+          />
+        </div>
+      </details>
+    );
+  }
+
   return (
-    <section className={`panel compact-reference-panel ${props.module === 'cranial_howells_dfa' ? 'compact-reference-panel-howells' : ''}`} aria-label={postcranial ? 'Postcranial DFA reference group selection' : 'Reference group selection'}>
+    <section className="panel compact-reference-panel" aria-label={postcranial ? `Postcranial ${selectedMethod} reference group selection` : 'Reference group selection'}>
       <div className="compact-reference-header">
         <div>
-          <p className="options-kicker">{postcranial ? 'Postcranial DFA setup' : 'Analysis setup'}</p>
-          <h3>{postcranial ? 'DFA Reference Groups' : 'Reference Groups'}</h3>
+          <p className="options-kicker">{postcranial ? `Postcranial ${selectedMethod} setup` : 'Analysis setup'}</p>
+          <h3>{postcranial ? `${selectedMethod === 'classification analysis' ? 'Classification' : selectedMethod} Reference Groups` : 'Reference Groups'}</h3>
           <p>{props.selectedGroups.size} selected</p>
         </div>
-        <div className="compact-reference-actions">
-          {props.onOpenExpanded && <button className="secondary compact-action" onClick={props.onOpenExpanded}>Expanded selection</button>}
-          <button className="secondary compact-action" onClick={props.onClearGroups}>Clear groups</button>
-        </div>
+        {groupActions}
       </div>
-      {postcranial && <p className="postcranial-dfa-group-note">These groups apply only to Postcranial DFA. Stature estimation uses the independent Stature group setting.</p>}
-      <div className="compact-reference-presets" aria-label="Reference group presets">
-        {props.analysisOptions.groups.default_group_sets.map((preset) => (
-          <button key={preset.id} className="compact-preset-button" onClick={() => props.onApplyPreset(preset.groups)}>
-            {preset.label}
-          </button>
-        ))}
-      </div>
+      {postcranial && (
+        <p className="postcranial-dfa-group-note">
+          These groups apply only to the Postcranial classification analysis. Stature estimation uses the independent Stature group setting{' '}
+          <strong>{props.hasAnalysisOptions ? 'in the Analysis Options tab' : 'in Stature settings below'}</strong>.
+        </p>
+      )}
+      {groupPresets}
       <div className="compact-reference-categories">
         {Object.entries(grouped).map(([category, groups]) => (
           <div className="compact-reference-category" key={category}>
             <strong>{humanize(category)}</strong>
             <div className="compact-group-row">
-              {groups.map((group) => (
-                <label key={group.id} className={`compact-group-chip ${props.selectedGroups.has(group.id) ? 'selected' : ''}`}>
-                  <input
-                    type="checkbox"
-                    checked={props.selectedGroups.has(group.id)}
-                    onChange={() => props.onToggleGroup(group.id)}
-                    aria-label={displayPractitionerGroupLabels
-                      ? `${group.label}, ${referenceCountLabel} ${group.reference_count}`
-                      : `${group.id}, ${group.label}, ${referenceCountLabel} ${group.reference_count}`}
-                  />
-                  <span>{displayPractitionerGroupLabels ? group.label : group.id}</span>
-                  <small aria-hidden="true">{group.reference_count}</small>
-                  <span className="sr-only">{displayPractitionerGroupLabels ? '' : `${group.label}; `}{referenceCountLabel} {group.reference_count}</span>
-                </label>
-              ))}
+              {groups.map((group) => renderGroupChip(group))}
             </div>
           </div>
         ))}
@@ -2549,12 +3171,14 @@ function PostcranialAnalysisPanel(props: {
   onRunStature: () => void;
   onOpenOptions?: () => void;
 }) {
+  const methodShort = analysisMethodShort(props.selectedGroupCount);
+  const methodLabel = methodShort === 'classification analysis' ? 'Classification Analysis' : methodShort;
   const dfaBlockedByGroups = props.selectedGroupCount < props.minimumGroupCount;
   const dfaStatus = props.dfaValidation.errors.length
     ? `${props.dfaValidation.errors.length} selected measurement issue(s) must be corrected.`
     : dfaBlockedByGroups
-      ? `Select at least ${props.minimumGroupCount} DFA reference groups.`
-      : `${props.selectedVariableCount} measurements and ${props.selectedGroupCount} DFA groups ready.`;
+      ? `Select at least ${props.minimumGroupCount} reference groups.`
+      : `${props.selectedVariableCount} measurements and ${props.selectedGroupCount} groups ready for ${methodShort}.`;
   const statureStatus = props.statureValidation.errors.length
     ? `${props.statureValidation.errors.length} selected measurement issue(s) must be corrected.`
     : props.selectedStatureVariableCount < 1
@@ -2571,11 +3195,11 @@ function PostcranialAnalysisPanel(props: {
       <div className="postcranial-analysis-choice-grid">
         <article className="postcranial-analysis-choice">
           <div>
-            <h4>Postcranial DFA</h4>
+            <h4>Postcranial {methodLabel}</h4>
             <small className={props.canRunDfa ? 'analysis-ready-status' : 'analysis-blocked-status'}>{dfaStatus}</small>
           </div>
           <button className="primary" onClick={props.onRunDfa} disabled={!props.canRunDfa} aria-busy={props.activeTask === 'dfa'}>
-            {props.activeTask === 'dfa' ? 'Running DFA…' : 'Run Postcranial DFA'}
+            {props.activeTask === 'dfa' ? `Running ${methodShort}…` : `Run Postcranial ${methodLabel}`}
           </button>
         </article>
         <article className="postcranial-analysis-choice stature-analysis-choice">
@@ -2760,14 +3384,14 @@ function StudentAnalysisSetup(props: {
             <label className="field-label">Stature group
               <select value={props.statureGroupMode} onChange={(event) => props.onStatureGroupModeChange(event.target.value as StatureGroupMode)}>
                 <option value="any">Any</option>
-                <option value="classified">Current top Postcranial DFA group</option>
+                <option value="classified">Current top Postcranial classification group</option>
                 <option value="manual">Manually selected group</option>
               </select>
             </label>
             {props.statureGroupMode === 'manual' && (
               <label className="field-label">Manual stature group
                 <select value={props.statureManualGroup} onChange={(event) => props.onStatureManualGroupChange(event.target.value)}>
-                  {STATURE_GROUP_OPTIONS.map((group) => <option key={group} value={group}>{group}</option>)}
+                  {STATURE_GROUP_OPTIONS[props.statureReference].map((group) => <option key={group} value={group}>{group}</option>)}
                 </select>
               </label>
             )}
@@ -2831,6 +3455,9 @@ function OptionsScreen(props: {
   statureUnits: StatureUnits;
   onStatureUnitsChange: (value: StatureUnits) => void;
   result: AnalyzeResponse | null;
+  selectedGroupCount: number;
+  viewMode: ViewMode;
+  onViewModeChange: (value: ViewMode) => void;
   sortGroupsMode: SortGroupsMode;
   onSortGroupsModeChange: (value: SortGroupsMode) => void;
   transformationMode: TransformationMode;
@@ -2862,6 +3489,7 @@ function OptionsScreen(props: {
   onOpenImportData: () => void;
 }) {
   const nearestNeighborValue = parseIntegerOrDefault(props.nearestNeighborCount, 15);
+  const selectedMethod = analysisMethodShort(props.selectedGroupCount);
   return (
     <div className="options-workspace fordics-options-surface">
       <section className="options-hero-panel">
@@ -2911,13 +3539,13 @@ function OptionsScreen(props: {
             <label className="field-label">Stature group
               <select value={props.statureGroupMode} onChange={(event) => props.onStatureGroupModeChange(event.target.value as StatureGroupMode)}>
                 <option value="any">Any</option>
-                <option value="classified">Use current top Postcranial DFA group</option>
+                <option value="classified">Use current top Postcranial classification group</option>
                 <option value="manual">Choose manual group</option>
               </select>
             </label>
             <label className="field-label">Manual group
               <select value={props.statureManualGroup} onChange={(event) => props.onStatureManualGroupChange(event.target.value)} disabled={props.statureGroupMode !== 'manual'}>
-                {STATURE_GROUP_OPTIONS.map((group) => <option key={group} value={group}>{group}</option>)}
+                {STATURE_GROUP_OPTIONS[props.statureReference].map((group) => <option key={group} value={group}>{group}</option>)}
               </select>
             </label>
             <label className="field-label">Sort stature table
@@ -2971,21 +3599,8 @@ function OptionsScreen(props: {
         </section>
       </div>
 
-      <section className="panel option-panel display-control-panel">
-        <div className="section-title-row">
-          <h3>Extended Results display</h3>
-        </div>
-        <div className="options-grid display-options-grid">
-          <DisplayOption label="Group means and standard deviations" checked={props.outputSections.summaryTables} onChange={() => props.onToggleOutputSection('summaryTables')} />
-          <DisplayOption label="Variance/correlation matrices" checked={props.outputSections.covarianceTables} onChange={() => props.onToggleOutputSection('covarianceTables')} />
-          <DisplayOption label="Canonical results" checked={props.outputSections.canonicalDetails} onChange={() => props.onToggleOutputSection('canonicalDetails')} />
-          <DisplayOption label="Classification statistics" checked={props.outputSections.classificationStats} onChange={() => props.onToggleOutputSection('classificationStats')} />
-          <DisplayOption label="Mahalanobis matrices" checked={props.outputSections.mahalanobisMatrices} onChange={() => props.onToggleOutputSection('mahalanobisMatrices')} />
-          <DisplayOption label="Reference classifications" checked={props.outputSections.referenceClassifications} onChange={() => props.onToggleOutputSection('referenceClassifications')} />
-          <DisplayOption label="Nearest neighbors" checked={props.outputSections.nearestNeighbors} onChange={() => props.onToggleOutputSection('nearestNeighbors')} />
-          <DisplayOption label="All stature equations" checked={props.outputSections.allStatureEquations} onChange={() => props.onToggleOutputSection('allStatureEquations')} />
-        </div>
-      </section>
+      <ExtendedResultsDisplayControls outputSections={props.outputSections} onToggleOutputSection={props.onToggleOutputSection}
+        selectedGroupCount={props.selectedGroupCount} showStature />
 
       <section className="panel option-panel fordics-options-expansion-panel">
         <div className="section-title-row">
@@ -2997,6 +3612,9 @@ function OptionsScreen(props: {
             <label><input type="radio" name="transformation-mode" checked={props.transformationMode === 'none'} onChange={() => props.onTransformationModeChange('none')} /> None</label>
             <label><input type="radio" name="transformation-mode" checked={props.transformationMode === 'log'} onChange={() => props.onTransformationModeChange('log')} /> Log</label>
             <label><input type="radio" name="transformation-mode" checked={props.transformationMode === 'shape'} onChange={() => props.onTransformationModeChange('shape')} /> Shape</label>
+            {props.transformationMode === 'shape' && <p className="helper-text">
+              {SHAPE_OPTION_HELP}{props.stepwiseMode !== 'none' && ` ${SHAPE_STEPWISE_OPTION_HELP}`}
+            </p>}
           </div>
           <div className="legacy-option-card active-legacy-option-card stepwise-option-card">
             <h4>Stepwise selection</h4>
@@ -3052,6 +3670,18 @@ function OptionsScreen(props: {
             <label className="field-label">Threshold
               <input className="stepwise-step-input" value={props.classifyOnlyIfTypFThreshold} onChange={(event) => props.onClassifyOnlyIfTypFThresholdChange(event.target.value)} inputMode="decimal" />
             </label>
+          </div>
+          <div className="legacy-option-card active-legacy-option-card viewing-mode-option-card">
+            <h4>Viewing mode</h4>
+            <label><input type="radio" name="view-mode" checked={props.viewMode === 'standard'} onChange={() => props.onViewModeChange('standard')} /> {viewModeLabel('standard')}</label>
+            <small className="helper-text">Current light interface and Apricot-based graph colors.</small>
+            <label><input type="radio" name="view-mode" checked={props.viewMode === 'high_contrast'} onChange={() => props.onViewModeChange('high_contrast')} /> {viewModeLabel('high_contrast')}</label>
+            <small className="helper-text">Navy interface with soft-white text and subdued borders.</small>
+            <label><input type="radio" name="view-mode" checked={props.viewMode === 'color_vision'} onChange={() => props.onViewModeChange('color_vision')} /> {viewModeLabel('color_vision')}</label>
+            <small className="helper-text">Graph colors, marker shapes, line styles, and patterns help distinguish groups.</small>
+            <label><input type="radio" name="view-mode" checked={props.viewMode === 'low_vision'} onChange={() => props.onViewModeChange('low_vision')} /> {viewModeLabel('low_vision')}</label>
+            <small className="helper-text">Charcoal background with high-contrast text and visible focus outlines.</small>
+            <span className="view-mode-current" role="status">Current: {viewModeLabel(props.viewMode)}{selectedMethod === 'classification analysis' ? '' : ` · ${selectedMethod}`}</span>
           </div>
         </div>
       </section>
@@ -3272,7 +3902,7 @@ function ImportGroupFieldSelector({ preview, onChange }: { preview: ImportPrevie
           {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
         </select>
       </label>
-      <p className="helper-text">Choose the field that defines the reference groups for custom-reference DFA. If Pop and Sex are present, FORDISC can derive sex-specific groups such as JF/JM.</p>
+      <p className="helper-text">Choose the field that defines the reference groups for custom-reference DFA/CVA. If Pop and Sex are present, FORDISC can derive sex-specific groups such as JF/JM.</p>
     </div>
   );
 }
@@ -3283,7 +3913,7 @@ function ImportCustomReferenceReadiness({ preview }: { preview: ImportPreview })
     <div className={`import-readiness-panel ${ready ? 'ready' : 'not-ready'}`}>
       <div>
         <h4>Custom reference data readiness</h4>
-        <p className="helper-text">Session reference dataset is {ready ? 'structurally ready for custom-reference DFA. When you run analysis, the case will be compared only to this imported reference dataset.' : 'not ready yet. ID, reference group field, rows, and at least two matched measurements are needed.'}</p>
+        <p className="helper-text">Session reference dataset is {ready ? 'structurally ready for custom-reference classification analysis. Exactly two retained groups produce DFA; three or more produce CVA. When you run analysis, the case will be compared only to this imported reference dataset.' : 'not ready yet. ID, reference group field, rows, and at least two matched measurements are needed.'}</p>
       </div>
       <div className="import-readiness-grid">
         <span>ID: <strong>{preview.idColumn ?? 'Missing'}</strong></span>
@@ -3322,7 +3952,7 @@ function ImportMissingnessDiagnostics({ preview }: { preview: ImportPreview }) {
       <div className="section-title-row simple-title-row">
         <h4>Measurement missingness impact</h4>
       </div>
-      <p className="helper-text">These variables most reduce the number of usable reference groups for the currently selected grouping field. Removing one of these measurements may increase the number of groups available for custom-reference DFA.</p>
+      <p className="helper-text">These variables most reduce the number of usable reference groups for the currently selected grouping field. Removing one of these measurements may increase the number of groups available for custom-reference analysis.</p>
       <div className="missingness-impact-table">
         <table>
           <caption className="sr-only">Measurement missingness impact</caption>
@@ -3370,6 +4000,31 @@ function ImportColumnSummary({ preview }: { preview: ImportPreview }) {
   );
 }
 
+function ExtendedResultsDisplayControls({ outputSections, onToggleOutputSection, selectedGroupCount, showStature }: {
+  outputSections: OutputSectionSettings;
+  onToggleOutputSection: (key: keyof OutputSectionSettings) => void;
+  selectedGroupCount: number;
+  showStature: boolean;
+}) {
+  return (
+    <section className="panel option-panel display-control-panel">
+      <div className="section-title-row">
+        <h3>Extended Results display</h3>
+      </div>
+      <div className="options-grid display-options-grid">
+        <DisplayOption label="Group means and standard deviations" checked={outputSections.summaryTables} onChange={() => onToggleOutputSection('summaryTables')} />
+        <DisplayOption label="Variance/correlation matrices" checked={outputSections.covarianceTables} onChange={() => onToggleOutputSection('covarianceTables')} />
+        <DisplayOption label={selectedGroupCount === 2 ? 'Discriminant function results' : selectedGroupCount >= 3 ? 'Canonical variate results' : 'DFA / CVA results'} checked={outputSections.canonicalDetails} onChange={() => onToggleOutputSection('canonicalDetails')} />
+        <DisplayOption label="Classification statistics" checked={outputSections.classificationStats} onChange={() => onToggleOutputSection('classificationStats')} />
+        <DisplayOption label="Mahalanobis matrices" checked={outputSections.mahalanobisMatrices} onChange={() => onToggleOutputSection('mahalanobisMatrices')} />
+        <DisplayOption label="Reference classifications" checked={outputSections.referenceClassifications} onChange={() => onToggleOutputSection('referenceClassifications')} />
+        <DisplayOption label="Nearest neighbors" checked={outputSections.nearestNeighbors} onChange={() => onToggleOutputSection('nearestNeighbors')} />
+        {showStature && <DisplayOption label="All stature equations" checked={outputSections.allStatureEquations} onChange={() => onToggleOutputSection('allStatureEquations')} />}
+      </div>
+    </section>
+  );
+}
+
 function DisplayOption({ label, checked, onChange }: { label: string; checked: boolean; onChange: () => void }) {
   return (
     <label className="checkbox-row option-checkbox light display-option">
@@ -3385,9 +4040,11 @@ function OptionsOutlierExcludeControl({ result, excludeIdsText, onExcludeIdsText
   const rows = result?.result?.extended_results?.outliers?.detected;
   const ids = Array.isArray(rows) ? extractOutlierIds(rows) : [];
   const idsKey = ids.join('|');
-  const existingIds = new Set(parseExcludeIds(excludeIdsText));
+  const imported = result?.operation === 'imported_dataset_dfa';
+  const parseIds = imported ? parseImportedExcludeIds : parseExcludeIds;
+  const existingIds = new Set(parseIds(excludeIdsText));
   const alreadyListed = ids.length > 0 && ids.every((id) => existingIds.has(id));
-  const actionComplete = ids.length > 0 && (alreadyListed || appliedIdsKey === idsKey);
+  const actionComplete = ids.length > 0 && (alreadyListed || (!imported && appliedIdsKey === idsKey));
   useEffect(() => {
     if (appliedIdsKey && appliedIdsKey !== idsKey) {
       setAppliedIdsKey('');
@@ -3396,7 +4053,7 @@ function OptionsOutlierExcludeControl({ result, excludeIdsText, onExcludeIdsText
   }, [appliedIdsKey, idsKey]);
   if (!ids.length) return null;
   const addIds = () => {
-    const merged = mergeExcludeIds(excludeIdsText, ids);
+    const merged = mergeExcludeIds(excludeIdsText, ids, parseIds);
     onExcludeIdsTextChange(merged.text);
     setAppliedIdsKey(idsKey);
     setFeedback(merged.addedCount > 0 ? `Outlier IDs added to Exclude IDs. Re-run analysis to apply the exclusion.` : 'Outlier IDs are already listed. Re-run analysis to apply the exclusion.');
@@ -3425,17 +4082,27 @@ function ResultsPageContent(props: {
   embedded?: boolean;
 }) {
   const result = props.result.result;
+  const imported = result.imported_dataset;
+  const labels = importedDatasetDisplayLabels(result);
   const classification = result.classification;
-  const topRelationship = Array.isArray(result.relationship) ? result.relationship[0] : null;
+  const relationship = Array.isArray(result.relationship) ? result.relationship : [];
+  const topRelationship = (imported
+    ? relationship.find((row: Record<string, any>) => row.group === classification?.predicted_group)
+    : undefined) ?? relationship[0];
   const best = result.best_estimate;
+  const statureLevel = result.stature_options?.prediction_interval_level;
   const variablesUsed = Array.isArray(result.variables_used) ? result.variables_used : [];
-  const wideGroupResults = analysisGroupCount(props.result) > WIDE_TABLE_GROUP_THRESHOLD;
+  const shapeRows = shapeDetailsRows(result);
+  const groupCount = analysisGroupCount(props.result);
+  const wideGroupResults = groupCount > WIDE_TABLE_GROUP_THRESHOLD;
   return (
     <div className={`stack results-screen-stack${props.embedded ? ' run-log-results-snapshot' : ''}${wideGroupResults ? ' wide-group-results' : ''}`}>
       {props.resultIsStale && (
         <section className="warning-panel stale-panel">
           <h3>Results may be out of date</h3>
-          <p>Measurements, selected variables, or reference groups changed after the last run. Run the analysis again before interpreting or exporting these results.</p>
+          <p>{imported
+            ? 'Run the analysis with the current dataset and settings before interpreting or exporting these results.'
+            : 'Measurements, selected variables, or reference groups changed after the last run. Run the analysis again before interpreting or exporting these results.'}</p>
         </section>
       )}
       <Warnings result={result} />
@@ -3446,30 +4113,55 @@ function ResultsPageContent(props: {
             <div className="metric-card primary-metric"><span>Classification mode</span><strong>Group-only</strong><small>Classify Case is off</small></div>
           ) : (
             <>
-              <div className="metric-card primary-metric"><span>Predicted group</span><strong>{classification.predicted_group}</strong>{result.classification_safeguard?.triggered && <small>{`Original: ${result.classification_safeguard.original_predicted_group ?? '—'}`}</small>}</div>
+              <div className="metric-card primary-metric"><span>Predicted group</span><strong data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, classification.predicted_group ?? '—')}</strong>{result.classification_safeguard?.triggered && <small>{`Original: ${labelForDatasetCode(labels, result.classification_safeguard.original_predicted_group ?? '—')}`}</small>}</div>
               <div className="metric-card"><span>Posterior probability</span><strong>{topRelationship ? formatProbability(topRelationship.posterior_probability) : '—'}</strong></div>
               {props.typicalityDisplay.chi && <div className="metric-card"><span>Typ. χ²</span><strong>{topRelationship ? formatProbability(topRelationship.typicality_chi_square) : '—'}</strong></div>}
               {props.typicalityDisplay.f && <div className="metric-card"><span>Typ. F</span><strong>{topRelationship ? formatProbability(topRelationship.typicality_f) : '—'}</strong></div>}
+              {props.typicalityDisplay.ranked && <div className="metric-card"><span>Typ. R</span><strong>{formatProbability(topRelationship?.typicality_ranked)}</strong></div>}
             </>
           )}
-          <div className="metric-card"><span>{classificationRateLabel(classification.rate_estimation?.method ?? result.classification_rate_estimation)} accuracy</span><strong>{classification.total_correct?.percent?.toFixed?.(1) ?? '—'}%</strong><small>{classification.total_correct ? `${classification.total_correct.correct}/${classification.total_correct.total}` : classification.rate_estimation?.label ?? 'classification rate'}</small></div>
+          <div className="metric-card"><span>{classificationAccuracyLabel(result)}</span><strong>{classification.total_correct?.percent?.toFixed?.(1) ?? '—'}%</strong><small>{classification.total_correct ? `${classification.total_correct.correct}/${classification.total_correct.total}` : classification.rate_estimation?.label ?? 'classification rate'}</small></div>
           {result.custom_reference && <div className="metric-card"><span>Reference source</span><strong>Custom</strong><small>{result.custom_reference.row_count ? `${result.custom_reference.row_count} reference rows` : 'Imported reference data'}</small></div>}
-          {result.transformation && result.transformation !== 'none' && <div className="metric-card"><span>Transformation</span><strong>{String(result.transformation).toUpperCase()}</strong><small>DFA values transformed before analysis</small></div>}
+          {imported && <div className="metric-card"><span>Reference source</span><strong data-i18n-skip="true">{imported.name}</strong><small>{imported.complete_count} complete of {imported.record_count} selected rows</small>
+            {Number(imported.nonpositive_row_count) > 0 && <small>{imported.nonpositive_row_count} rows with nonpositive candidate values</small>}
+          </div>}
+          {result.transformation && result.transformation !== 'none' && <div className="metric-card"><span>Transformation</span>
+            <strong>{result.transformation === 'shape' ? 'Shape' : imported ? importedTransformationLabel(result) : String(result.transformation).toUpperCase()}</strong>
+            <small>{imported ? 'Summary statistics use transformed values' : `${analysisMethodShort(groupCount)} values transformed before analysis`}</small>
+          </div>}
           {result.stepwise?.active && <div className="metric-card"><span>Stepwise selection</span><strong>{result.stepwise.selected_variable_count ?? variablesUsed.length} variables</strong><small>{result.stepwise.label ?? 'FD3-style forward selection'}</small></div>}
         </section>
       ) : null}
+      {shapeRows.length > 0 && (
+        <div className="context-grid diagnostic-grid" role="group" aria-label="Shape transformation details">
+          {shapeRows.map(({ item, value }) => <ContextItem key={item} label={item} value={String(value)} />)}
+        </div>
+      )}
+      {imported && classification?.case_classified && !result.classification_safeguard?.triggered && (
+        <p className="helper-text">The predicted group is the best match among the selected reference groups, even when typicality is low. Use typicality to assess absolute fit.</p>
+      )}
+      {imported && result.stepwise?.active && (
+        <div className="context-grid diagnostic-grid">
+          {importedRunDetailRows(props.result).map((row) => <ContextItem key={row.item} label={row.item} value={String(row.value)} />)}
+        </div>
+      )}
+      {imported && variablesUsed.length > 0 && <p className="helper-text">
+        <strong>Variables used</strong>{' '}
+        <span data-i18n-skip="true">{variablesUsed.slice(0, 8).map((code: string) => labelForDatasetCode(labels, code)).join(', ')}</span>
+        {variablesUsed.length > 8 && ` and ${variablesUsed.length - 8} more in Extended Results`}
+      </p>}
       {best && (
         <section className="summary-grid results-summary-grid stature-summary-grid">
           <div className="metric-card primary-metric"><span>Best stature estimate</span><strong>{formatStatureCell('Point_Est', best?.Point_Est, props.statureUnits)} {statureUnitAbbreviation(props.statureUnits)}</strong><small>{best?.Measurement ?? 'No equation selected'}</small></div>
-          <div className="metric-card"><span>Prediction interval</span><strong>{best ? `${formatStatureCell('L', best.L, props.statureUnits)}–${formatStatureCell('U', best.U, props.statureUnits)} ${statureUnitAbbreviation(props.statureUnits)}` : '—'}</strong><small>{best?.PI ? `PI width ${formatStatureCell('PI', best.PI, props.statureUnits)} ${statureUnitAbbreviation(props.statureUnits)}` : 'Interval limits'}</small></div>
+          <div className="metric-card"><span>{staturePredictionIntervalLabel(statureLevel)}</span><strong>{`${formatStatureCell('L', best.L, props.statureUnits)}–${formatStatureCell('U', best.U, props.statureUnits)} ${statureUnitAbbreviation(props.statureUnits)}`}</strong><small>{best.PI != null ? `Half-width ${formatStatureIntervalHalfWidth(best.PI, props.statureUnits)}` : 'Interval limits'}</small></div>
           <div className="metric-card"><span>Equation value</span><strong>{formatStatureCell('Value', best?.Value, props.statureUnits)}</strong><small>Measurement sum used by best equation</small></div>
           <div className="metric-card"><span>Equations evaluated</span><strong>{result.stature_result_count ?? result.result_count ?? '—'}</strong><small>{result.stature_displayed_count ?? result.displayed_count ?? '—'} displayed in Results</small></div>
           <div className="metric-card"><span>Stature reference</span><strong>{result.stature_options?.stature_reference_label ?? '20th C FStats'}</strong><small>{Array.isArray(result.stature_options?.resolved_groups) ? `Group: ${result.stature_options.resolved_groups.join(', ')}` : 'Group: Any'}</small></div>
         </section>
       )}
       {classification && <ResultsDiagnostics result={result} classificationMatrixMode={props.classificationMatrixMode} />}
-      {Array.isArray(result.relationship) && result.relationship.length > 0 && <RelationshipTable rows={result.relationship} sortGroupsMode={props.sortGroupsMode} typicalityDisplay={props.typicalityDisplay} />}
-      {Array.isArray(result.top_results) && <GenericTable title="Top Stature Estimates" rows={result.top_results.slice(0, 25)} statureUnits={props.statureUnits} />}
+      {Array.isArray(result.relationship) && result.relationship.length > 0 && <RelationshipTable rows={result.relationship} sortGroupsMode={props.sortGroupsMode} typicalityDisplay={props.typicalityDisplay} labels={labels} classifiedGroup={labels ? (classification?.predicted_group ?? null) : undefined} />}
+      {Array.isArray(result.top_results) && <GenericTable title="Top Stature Estimates" rows={result.top_results.slice(0, 25)} statureUnits={props.statureUnits} statureLevel={statureLevel} />}
     </div>
   );
 }
@@ -3509,6 +4201,8 @@ function ResultsScreen(props: {
   typicalityDisplay: TypicalityDisplaySettings;
   statureUnits: StatureUnits;
   classifyCase: boolean;
+  imported?: boolean;
+  importedRunIssue?: string | null;
 }) {
   if (props.apiError) return <ApiErrorPanel error={props.apiError} onOpenMeasurements={props.onOpenMeasurements} onOpenGroups={props.onOpenGroups} />;
   if (!props.result) {
@@ -3537,7 +4231,7 @@ function ResultsScreen(props: {
     }
     return (
       <div className="stack">
-        <RunReadinessPanel validation={props.validation} canRun={props.canRun} loading={props.loading} activeTask={props.activeTask} onRun={props.onRun} onOpenMeasurements={props.onOpenMeasurements} onOpenGroups={props.onOpenGroups} groupActionLabel={props.groupActionLabel} checkMeasurementErrors={props.checkMeasurementErrors} classifyCase={props.classifyCase} />
+        <RunReadinessPanel validation={props.validation} canRun={props.canRun} loading={props.loading} activeTask={props.activeTask} onRun={props.onRun} onOpenMeasurements={props.onOpenMeasurements} onOpenGroups={props.onOpenGroups} groupActionLabel={props.groupActionLabel} checkMeasurementErrors={props.checkMeasurementErrors} classifyCase={props.classifyCase} imported={props.imported} importedRunIssue={props.importedRunIssue} />
       </div>
     );
   }
@@ -3556,12 +4250,12 @@ function ResultsScreen(props: {
   );
 }
 
-function RunReadinessPanel(props: { validation: ClientValidation; canRun: boolean; loading: boolean; activeTask: ActiveAnalysisTask; onRun: () => void; onOpenMeasurements?: () => void; onOpenGroups?: () => void; groupActionLabel?: string; checkMeasurementErrors: boolean; classifyCase: boolean }) {
+function RunReadinessPanel(props: { validation: ClientValidation; canRun: boolean; loading: boolean; activeTask: ActiveAnalysisTask; onRun: () => void; onOpenMeasurements?: () => void; onOpenGroups?: () => void; groupActionLabel?: string; checkMeasurementErrors: boolean; classifyCase: boolean; imported?: boolean; importedRunIssue?: string | null }) {
   return (
     <section className="panel run-panel">
       <h3>No results yet</h3>
-      <p>{props.classifyCase ? 'Enter measurements, select reference groups, then run the analysis.' : 'Select variables and reference groups, then run group classification.'}</p>
-      {!props.checkMeasurementErrors && (
+      <p>{props.imported ? 'Run the imported dataset to see its classification results.' : props.classifyCase ? 'Enter measurements, select reference groups, then run the analysis.' : 'Select variables and reference groups, then run group classification.'}</p>
+      {!props.imported && !props.checkMeasurementErrors && (
         <div className="measurement-check-skipped-alert">
           <strong>Check for measurement error is off.</strong>
           <span> Measurement range checking will be skipped for this analysis.</span>
@@ -3577,7 +4271,9 @@ function RunReadinessPanel(props: { validation: ClientValidation; canRun: boolea
         </div>
       )}
       <div className="toolbar">
-        <button className="primary" onClick={props.onRun} disabled={!props.canRun}>{props.activeTask === 'dfa' ? 'Processing…' : 'Run Analysis'}</button>
+        {props.imported
+          ? <ImportedRunButton onRun={props.onRun} issue={props.importedRunIssue ?? null} busy={props.loading} />
+          : <button className="primary" onClick={props.onRun} disabled={!props.canRun}>{props.activeTask === 'dfa' ? 'Processing…' : 'Run Analysis'}</button>}
         {props.onOpenMeasurements && <button className="secondary" onClick={props.onOpenMeasurements}>Measurements</button>}
         {props.onOpenGroups && <button className="secondary" onClick={props.onOpenGroups}>{props.groupActionLabel ?? 'Groups'}</button>}
       </div>
@@ -3595,7 +4291,7 @@ function ResultsOutlierAction({ result, excludeIdsText, onExcludeIdsTextChange }
   const detectedRows = result.extended_results?.outliers?.detected;
   const rows = Array.isArray(detectedRows) ? cleanOutlierRows(detectedRows) : [];
   if (!rows.length) return null;
-  return <OutlierIdsControl rows={rows} excludeIdsText={excludeIdsText} onExcludeIdsTextChange={onExcludeIdsTextChange} />;
+  return <OutlierIdsControl rows={rows} excludeIdsText={excludeIdsText} onExcludeIdsTextChange={onExcludeIdsTextChange} imported={Boolean(result.imported_dataset)} />;
 }
 
 function ResultsOutlierDetection({ result, excludeIdsText, onExcludeIdsTextChange }: { result: Record<string, any>; excludeIdsText: string; onExcludeIdsTextChange: (value: string) => void }) {
@@ -3621,13 +4317,14 @@ function ResultsOutlierDetection({ result, excludeIdsText, onExcludeIdsTextChang
         <ContextItem label="Excluded" value={String(excludedCount)} />
       </div>
       {outlierSummary?.warning && <p className="outlier-inline-warning">{outlierSummary.warning}</p>}
-      {rows.length > 0 && <OutlierIdsControl rows={rows} excludeIdsText={excludeIdsText} onExcludeIdsTextChange={onExcludeIdsTextChange} />}
-      {rows.length > 0 && <GenericTable title={`Reference Outliers at F Typ p <= ${formatProbability(threshold)}`} rows={rows} />}
+      {rows.length > 0 && <OutlierIdsControl rows={rows} excludeIdsText={excludeIdsText} onExcludeIdsTextChange={onExcludeIdsTextChange} imported={Boolean(result.imported_dataset)} />}
+      {rows.length > 0 && <GenericTable title={`Reference Outliers at F Typ p <= ${formatProbability(threshold)}`} rows={rows} labels={importedDatasetDisplayLabels(result)} />}
     </section>
   );
 }
 
 function ResultsDiagnostics({ result, classificationMatrixMode }: { result: Record<string, any>; classificationMatrixMode: ClassificationMatrixMode }) {
+  const labels = importedDatasetDisplayLabels(result);
   const measurementChecks = Array.isArray(result.measurement_checks) ? result.measurement_checks : [];
   const classificationBlock = result.extended_results?.classification;
   const matrix = classificationBlock?.fd3_table ?? classificationBlock?.table;
@@ -3641,18 +4338,59 @@ function ResultsDiagnostics({ result, classificationMatrixMode }: { result: Reco
         <h3>Analysis Checks</h3>
       </div>
       <div className="context-grid diagnostic-grid">
-        <ContextItem label="Measurement checks" value={measurementChecks.length ? `${measurementChecks.length} variables checked` : 'Not available'} />
+        {!labels && <ContextItem label="Measurement checks" value={measurementChecks.length ? `${measurementChecks.length} variables checked` : 'Not available'} />}
         <ContextItem label="Reference outliers" value={formatOutlierSummary(result.outliers)} />
         <ContextItem label="ln VCVM determinant" value={formatNumber(lnDet)} />
-        <ContextItem label={`${classificationRateLabel(result.classification?.rate_estimation?.method)} accuracy`} value={totalCorrect?.percent !== undefined ? `${formatNumber(totalCorrect.percent)}% (${totalCorrect.correct}/${totalCorrect.total})` : '—'} />
+        <ContextItem label={classificationAccuracyLabel(result)} value={totalCorrect?.percent !== undefined ? `${formatNumber(totalCorrect.percent)}% (${totalCorrect.correct}/${totalCorrect.total})` : '—'} />
       </div>
-      {measurementChecks.length > 0 && <MeasurementChecksTable rows={measurementChecks.slice(0, 25)} />}
-      {Array.isArray(matrix) && <ClassificationMatrixTable classification={classificationBlock} mode={classificationMatrixMode} rateMethod={result.classification?.rate_estimation} />}
+      {measurementChecks.length > 0 && <MeasurementChecksTable rows={measurementChecks.slice(0, 25)}
+        showWeights={analysisResultGroupCount(result) === 2} shapeScale={usesShapeMeasurementScale(result)} />}
+      {Array.isArray(matrix) && <ClassificationMatrixTable classification={classificationBlock} mode={classificationMatrixMode} rateMethod={result.classification?.rate_estimation} labels={labels} />}
     </section>
   );
 }
 
+function importedTransformationLabel(result: AnalyzeResponse['result']): string {
+  if (result.transformation === 'log') return 'Natural log × 100';
+  if (result.transformation === 'shape') return 'Shape';
+  return 'None';
+}
+
+function importedTransformationRows(result: AnalyzeResponse) {
+  const source = result.result.imported_dataset;
+  const mode = result.result.transformation;
+  const rows: Array<{ item: string; value: string | number }> = [{ item: 'Transformation', value: importedTransformationLabel(result.result) }];
+  if (mode !== 'log' && mode !== 'shape') return rows;
+  const labels = importedDatasetDisplayLabels(result.result);
+  if (mode === 'shape') {
+    rows.push(...shapeDetailsRows(result.result));
+  } else if (Array.isArray(source?.transformation_variables)) {
+    rows.push({
+      item: 'Log-transformed variables',
+      value: source.transformation_variables.map((code: string) => labelForDatasetCode(labels, code)).join(', ')
+    });
+  }
+  if (Number(source?.nonpositive_row_count) > 0) {
+    rows.push({ item: 'Reference rows with nonpositive candidate values', value: source.nonpositive_row_count });
+  }
+  return rows;
+}
+
+const SHAPE_MEASUREMENT_CHECKS_NOTE = 'Values are shown on the Shape scale.';
+
 function customReferenceSummaryRows(result: AnalyzeResponse | null) {
+  const source = result?.result?.imported_dataset;
+  if (result && source) {
+    const labels = importedDatasetDisplayLabels(result.result);
+    const present = (values: string[] | undefined) => values?.map((code) => labelForDatasetCode(labels, code)).join(', ') ?? '—';
+    return [{
+      source: source.name,
+      selected_rows: source.record_count,
+      groups: present(result.result.groups),
+      variables_used: present(result.result.variables_used),
+      ...Object.fromEntries([...importedTransformationRows(result), ...importedRunDetailRows(result)].map(({ item, value }) => [item, value]))
+    }];
+  }
   const custom = result?.result?.custom_reference;
   if (!custom) return [] as Array<Record<string, any>>;
   return [{
@@ -3665,13 +4403,20 @@ function customReferenceSummaryRows(result: AnalyzeResponse | null) {
   }];
 }
 
-function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange, outputSections, classificationMatrixMode, typicalityDisplay, statureUnits }: { result: AnalyzeResponse | null; excludeIdsText: string; onExcludeIdsTextChange: (value: string) => void; outputSections: OutputSectionSettings; classificationMatrixMode: ClassificationMatrixMode; typicalityDisplay: TypicalityDisplaySettings; statureUnits: StatureUnits }) {
+function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange, outputSections, classificationMatrixMode, typicalityDisplay, statureUnits, matchFd3AxisDirection }: { result: AnalyzeResponse | null; excludeIdsText: string; onExcludeIdsTextChange: (value: string) => void; outputSections: OutputSectionSettings; classificationMatrixMode: ClassificationMatrixMode; typicalityDisplay: TypicalityDisplaySettings; statureUnits: StatureUnits; matchFd3AxisDirection: boolean }) {
   const extended = result?.result?.extended_results;
   if (!result) return <EmptyPanel title="No analysis has been run" message="Run an analysis to populate Extended Results." />;
   if (!extended) return <EmptyPanel title="Extended Results unavailable" message="This response does not include extended data." />;
   const neighbors = Array.isArray(extended.nearest_neighbors) ? extended.nearest_neighbors : [];
   const hasOutlierDetails = Boolean(extended.outliers && Array.isArray(extended.outliers.detected));
   const customReferenceRows = customReferenceSummaryRows(result);
+  const labels = importedDatasetDisplayLabels(result.result);
+  const groupCount = analysisGroupCount(result);
+  const twoGroup = groupCount === 2;
+  const orientationMultiplier = canonicalOrientationMultiplier(groupCount, matchFd3AxisDirection);
+  const caseScoreRows = Array.isArray(extended.case_canonical_score)
+    ? extended.case_canonical_score : extended.case_canonical_score ? [extended.case_canonical_score] : [];
+  const groupMeanScores = Array.isArray(extended.group_mean_canonical_scores) ? extended.group_mean_canonical_scores : [];
   return (
     <div className={`stack extended-results-stack${analysisGroupCount(result) > WIDE_TABLE_GROUP_THRESHOLD ? ' wide-group-results' : ''}`}>
       {customReferenceRows.length > 0 && (
@@ -3685,22 +4430,25 @@ function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange,
             Method: extended.stepwise.label,
             Metric: extended.stepwise.selection_metric,
             Selected: extended.stepwise.selected_variable_count,
+            ...(labels && Array.isArray(result.result.variables_used)
+              ? { 'Variables used': result.result.variables_used.map((code: string) => labelForDatasetCode(labels, code)).join(', ') }
+              : {}),
             Requested: extended.stepwise.original_variable_count,
             Threshold: extended.stepwise.threshold,
             Weighting: extended.stepwise.weighting ?? 'unweighted',
             Score: extended.stepwise.best_score
           }]} />
-          {Array.isArray(extended.stepwise.step_log) && <GenericTable title="Stepwise Selection Steps (first 250)" rows={extended.stepwise.step_log.slice(0, 250)} />}
+          {Array.isArray(extended.stepwise.step_log) && <GenericTable title="Stepwise Selection Steps (first 250)" rows={extended.stepwise.step_log.slice(0, 250)} labels={labels} />}
         </ExtendedResultGroup>
       )}
-      {outputSections.canonicalDetails && extended.case_canonical_score && (
-        <ExtendedResultGroup title="Canonical Variate Results">
-          <GenericTable title="Case Canonical Variate Score" rows={Array.isArray(extended.case_canonical_score) ? extended.case_canonical_score : [extended.case_canonical_score]} />
-          {extended.group_mean_canonical_scores && <GenericTable title="Group Mean Canonical Variate Scores" rows={extended.group_mean_canonical_scores} />}
-          {extended.canonical_structure_coefficients && <GenericTable title="Canonical Structure Coefficients" rows={extended.canonical_structure_coefficients} />}
+      {outputSections.canonicalDetails && (caseScoreRows.length > 0 || groupMeanScores.length > 0) && (
+        <ExtendedResultGroup title={twoGroup ? 'Discriminant Function Results' : 'Canonical Variate Analysis Results'}>
+          {caseScoreRows.length > 0 && <GenericTable title={twoGroup ? 'Case Discriminant Function Score' : 'Case Canonical Variate Scores'} rows={canonicalDisplayRows(caseScoreRows, orientationMultiplier)} labels={labels} />}
+          <GenericTable title="Group Mean Canonical Variate Scores" rows={canonicalDisplayRows(groupMeanScores, orientationMultiplier)} labels={labels} />
+          {Array.isArray(extended.canonical_structure_coefficients) && <GenericTable title={twoGroup ? 'Discriminant Structure Coefficients' : 'Canonical Structure Coefficients'} rows={canonicalDisplayRows(extended.canonical_structure_coefficients, orientationMultiplier, true)} labels={labels} />}
           {extended.model?.eigenvalues && <GenericTable title="Eigenvalues and Percentage of Total Variation" rows={modelEigenRows(extended.model)} />}
-          {extended.model?.wilks_lambda !== undefined && <GenericTable title="Model Discriminant Summary" rows={[{ "Wilks Lambda": extended.model.wilks_lambda }]} />}
-          {extended.reference_canonical_scores && <GenericTable title="Reference Individual Canonical Variate Scores (first 250)" rows={extended.reference_canonical_scores.slice(0, 250)} />}
+          {extended.model?.wilks_lambda !== undefined && <GenericTable title={twoGroup ? 'Model Discriminant Summary' : 'Model Canonical Summary'} rows={[{ "Wilks Lambda": extended.model.wilks_lambda }]} />}
+          {Array.isArray(extended.reference_canonical_scores) && <GenericTable title={twoGroup ? 'Reference Individual Discriminant Function Scores (first 250)' : 'Reference Individual Canonical Variate Scores (first 250)'} rows={canonicalDisplayRows(extended.reference_canonical_scores.slice(0, 250), orientationMultiplier)} labels={labels} />}
           {extended.ln_correlation_matrix_determinant !== undefined && <GenericTable title="Natural Log of Correlation Matrix Determinant" rows={[{ value: extended.ln_correlation_matrix_determinant }]} />}
         </ExtendedResultGroup>
       )}
@@ -3708,15 +4456,15 @@ function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange,
       {outputSections.classificationStats && extended.additional_classification_statistics?.summary && (
         <ExtendedResultGroup title="Classification Statistics">
           <GenericTable title="Additional Classification Statistics Summary" rows={[extended.additional_classification_statistics.summary]} />
-          {extended.additional_classification_statistics?.rows && <GenericTable title="Additional Classification Statistics" rows={extended.additional_classification_statistics.rows} />}
-          {(extended.classification?.fd3_table || extended.classification?.table) && <ClassificationMatrixTable classification={extended.classification} mode={classificationMatrixMode} rateMethod={extended.classification?.rate_estimation} />}
+          {extended.additional_classification_statistics?.rows && <GenericTable title="Additional Classification Statistics" rows={extended.additional_classification_statistics.rows} labels={labels} />}
+          {(extended.classification?.fd3_table || extended.classification?.table) && <ClassificationMatrixTable classification={extended.classification} mode={classificationMatrixMode} rateMethod={extended.classification?.rate_estimation} labels={labels} />}
         </ExtendedResultGroup>
       )}
 
       {outputSections.mahalanobisMatrices && (extended.pairwise_mahalanobis || extended.pairwise_mahalanobis_significance) && (
         <ExtendedResultGroup title="Mahalanobis Distances">
-          {extended.pairwise_mahalanobis && <GenericTable title="Mahalanobis Distance Matrix" rows={extended.pairwise_mahalanobis} />}
-          {extended.pairwise_mahalanobis_significance && <GenericTable title="Significance of Mahalanobis Distances" rows={extended.pairwise_mahalanobis_significance} />}
+          {extended.pairwise_mahalanobis && <GenericTable title="Mahalanobis Distance Matrix" rows={extended.pairwise_mahalanobis} labels={labels} />}
+          {extended.pairwise_mahalanobis_significance && <GenericTable title="Significance of Mahalanobis Distances" rows={extended.pairwise_mahalanobis_significance} labels={labels} />}
         </ExtendedResultGroup>
       )}
 
@@ -3728,16 +4476,16 @@ function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange,
 
       {(outputSections.referenceClassifications || outputSections.nearestNeighbors) && (
         <ExtendedResultGroup title="Reference Classification and Outlier Listing">
-          {outputSections.referenceClassifications && extended.reference_classifications && <GenericTable title="Reference Sample Classifications and Outlier Flags" rows={extended.reference_classifications} />}
-          {outputSections.nearestNeighbors && neighbors.length > 0 && <GenericTable title={`Nearest ${neighbors.length} Discriminant Neighbors`} rows={neighbors} />}
-          {outputSections.nearestNeighbors && neighbors.length > 0 && <GenericTable title="Nearest Neighbors by Population" rows={neighborSummaryRows(neighbors)} />}
+          {outputSections.referenceClassifications && extended.reference_classifications && <GenericTable title="Reference Sample Classifications and Outlier Flags" rows={extended.reference_classifications} labels={labels} />}
+          {outputSections.nearestNeighbors && neighbors.length > 0 && <GenericTable title={`Nearest ${neighbors.length} ${twoGroup ? 'Discriminant' : 'Canonical'} Neighbors`} rows={neighbors} labels={labels} />}
+          {outputSections.nearestNeighbors && neighbors.length > 0 && <GenericTable title={labels ? 'Nearest Neighbors by Group' : 'Nearest Neighbors by Population'} rows={neighborSummaryRows(neighbors)} labels={labels} />}
         </ExtendedResultGroup>
       )}
 
       {outputSections.summaryTables && (extended.group_means || extended.group_sds) && (
         <ExtendedResultGroup title="Reference Sample Summary">
-          {extended.group_means && <GenericTable title="Group Means" rows={extended.group_means} />}
-          {extended.group_sds && <GenericTable title="Standard Deviations" rows={extended.group_sds} />}
+          {extended.group_means && <GenericTable title="Group Means" rows={extended.group_means} labels={labels} />}
+          {extended.group_sds && <GenericTable title="Standard Deviations" rows={extended.group_sds} labels={labels} />}
         </ExtendedResultGroup>
       )}
 
@@ -3745,20 +4493,20 @@ function ExtendedResultsScreen({ result, excludeIdsText, onExcludeIdsTextChange,
         <ExtendedResultGroup title="Variance-Covariance Diagnostics">
           {extended.pooled_vcvm_summary && <GenericTable title="Pooled Within-Group VCVM Summary" rows={Array.isArray(extended.pooled_vcvm_summary) ? extended.pooled_vcvm_summary : [extended.pooled_vcvm_summary]} />}
           {extended.vcvm_homogeneity && <GenericTable title="VCVM Homogeneity Test (Kullback)" rows={Array.isArray(extended.vcvm_homogeneity) ? extended.vcvm_homogeneity : [extended.vcvm_homogeneity]} />}
-          {extended.within_group_vcvm_summaries && <GenericTable title="Within-Group VCVM Determinants and Traces" rows={extended.within_group_vcvm_summaries} />}
-          {extended.pooled_vcvm && <GenericTable title="Pooled Within-Group Variance-Covariance Matrix" rows={extended.pooled_vcvm} />}
-          {extended.pooled_cor && <GenericTable title="Pooled Within-Group Correlation Matrix" rows={extended.pooled_cor} />}
+          {extended.within_group_vcvm_summaries && <GenericTable title="Within-Group VCVM Determinants and Traces" rows={extended.within_group_vcvm_summaries} labels={labels} />}
+          {extended.pooled_vcvm && <GenericTable title="Pooled Within-Group Variance-Covariance Matrix" rows={extended.pooled_vcvm} labels={labels} />}
+          {extended.pooled_cor && <GenericTable title="Pooled Within-Group Correlation Matrix" rows={extended.pooled_cor} labels={labels} />}
           {extended.total_vcvm_summary && <GenericTable title="Total Sample VCVM Summary" rows={Array.isArray(extended.total_vcvm_summary) ? extended.total_vcvm_summary : [extended.total_vcvm_summary]} />}
-          {extended.total_vcvm && <GenericTable title="Total Sample VCVM" rows={extended.total_vcvm} />}
-          {extended.within_group_vcvms && <GenericTable title="Within-Group VCVMs" rows={extended.within_group_vcvms.slice(0, 500)} />}
-          {extended.jackknifed_vcvm_summaries && <GenericTable title="Jackknifed VCVM Summaries (first 100)" rows={extended.jackknifed_vcvm_summaries.slice(0, 100)} />}
-          {extended.jackknifed_vcvms && <GenericTable title="Jackknifed VCVM Matrix Rows (first 250)" rows={extended.jackknifed_vcvms.slice(0, 250)} />}
+          {extended.total_vcvm && <GenericTable title="Total Sample VCVM" rows={extended.total_vcvm} labels={labels} />}
+          {extended.within_group_vcvms && <GenericTable title="Within-Group VCVMs" rows={extended.within_group_vcvms.slice(0, 500)} labels={labels} />}
+          {extended.jackknifed_vcvm_summaries && <GenericTable title="Jackknifed VCVM Summaries (first 100)" rows={extended.jackknifed_vcvm_summaries.slice(0, 100)} labels={labels} />}
+          {extended.jackknifed_vcvms && <GenericTable title="Jackknifed VCVM Matrix Rows (first 250)" rows={extended.jackknifed_vcvms.slice(0, 250)} labels={labels} />}
         </ExtendedResultGroup>
       )}
 
       {outputSections.allStatureEquations && extended.all_results && (
         <ExtendedResultGroup title="Stature Equation Details">
-          <GenericTable title="All Stature Equations" rows={extended.all_results.slice(0, 100)} statureUnits={statureUnits} />
+          <GenericTable title="All Stature Equations" rows={extended.all_results.slice(0, 100)} statureUnits={statureUnits} statureLevel={result.result.stature_options?.prediction_interval_level} />
         </ExtendedResultGroup>
       )}
     </div>
@@ -3774,14 +4522,15 @@ function ExtendedResultGroup({ title, children }: { title: string; children: any
   );
 }
 
-function OutlierIdsControl({ rows, excludeIdsText, onExcludeIdsTextChange }: { rows: Array<Record<string, any>>; excludeIdsText: string; onExcludeIdsTextChange: (value: string) => void }) {
+function OutlierIdsControl({ rows, excludeIdsText, onExcludeIdsTextChange, imported = false }: { rows: Array<Record<string, any>>; excludeIdsText: string; onExcludeIdsTextChange: (value: string) => void; imported?: boolean }) {
   const [feedback, setFeedback] = useState('');
   const [appliedIdsKey, setAppliedIdsKey] = useState('');
   const ids = extractOutlierIds(rows);
   const idsKey = ids.join('|');
-  const existingIds = new Set(parseExcludeIds(excludeIdsText));
+  const parseIds = imported ? parseImportedExcludeIds : parseExcludeIds;
+  const existingIds = new Set(parseIds(excludeIdsText));
   const alreadyListed = ids.length > 0 && ids.every((id) => existingIds.has(id));
-  const actionComplete = ids.length > 0 && (alreadyListed || appliedIdsKey === idsKey);
+  const actionComplete = ids.length > 0 && (alreadyListed || (!imported && appliedIdsKey === idsKey));
   useEffect(() => {
     if (appliedIdsKey && appliedIdsKey !== idsKey) {
       setAppliedIdsKey('');
@@ -3790,7 +4539,7 @@ function OutlierIdsControl({ rows, excludeIdsText, onExcludeIdsTextChange }: { r
   }, [appliedIdsKey, idsKey]);
   if (!ids.length) return null;
   const addIds = () => {
-    const merged = mergeExcludeIds(excludeIdsText, ids);
+    const merged = mergeExcludeIds(excludeIdsText, ids, parseIds);
     onExcludeIdsTextChange(merged.text);
     setAppliedIdsKey(idsKey);
     setFeedback(merged.addedCount > 0 ? `Outlier IDs added to Exclude IDs. Re-run analysis to apply the exclusion.` : 'Outlier IDs are already listed. Re-run analysis to apply the exclusion.');
@@ -3809,8 +4558,10 @@ function OutlierIdsControl({ rows, excludeIdsText, onExcludeIdsTextChange }: { r
   );
 }
 
-function GraphScreen({ result, module, allowDownload, statureUnits }: { result: AnalyzeResponse | null; module: ModuleId; allowDownload: boolean; statureUnits: StatureUnits }) {
+function GraphScreen({ result, module, allowDownload, statureUnits, viewMode, matchFd3AxisDirection, onMatchFd3AxisDirectionChange }: { result: AnalyzeResponse | null; module: ModuleId; allowDownload: boolean; statureUnits: StatureUnits; viewMode: ViewMode; matchFd3AxisDirection: boolean; onMatchFd3AxisDirectionChange: (value: boolean) => void }) {
   const graphData = result?.result?.graph_data ?? result?.result?.extended_results ?? {};
+  const imported = result?.result?.imported_dataset;
+  const labels = importedDatasetDisplayLabels(result?.result);
   const centroids = graphData?.group_mean_canonical_scores;
   const referenceCanonicalScores = graphData?.reference_canonical_scores;
   const referencePosteriorProbabilities = graphData?.reference_posterior_probabilities;
@@ -3828,7 +4579,6 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
   const [xAxis, setXAxis] = useState('LD1');
   const [yAxis, setYAxis] = useState('LD2');
   const [histogramBinWidth, setHistogramBinWidth] = useState('0.5');
-  const [matchFd3AxisDirection, setMatchFd3AxisDirection] = useState(true);
   const [graphExpanded, setGraphExpanded] = useState(false);
   const graphExpandButtonRef = useRef<HTMLButtonElement | null>(null);
   const showLabels = true;
@@ -3836,6 +4586,7 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
   const [showReferencePoints, setShowReferencePoints] = useState(true);
   const [showCentroids, setShowCentroids] = useState(true);
   const [showEllipses, setShowEllipses] = useState(true);
+  const [showSexOnly, setShowSexOnly] = useState(false);
   const showCasePoint = true;
   const [visibleGroups, setVisibleGroups] = useState<Set<string>>(new Set());
   const resultGroupLabels = Array.isArray(result?.result?.groups)
@@ -3853,6 +4604,10 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
   useEffect(() => {
     setVisibleGroups(new Set(canonicalGroupLabelsForState));
   }, [canonicalGroupStateKey]);
+
+  useEffect(() => {
+    setShowSexOnly(false);
+  }, [result, module]);
 
   useEffect(() => {
     setSelectedStatureGraphIndex(0);
@@ -3889,20 +4644,31 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
   const eigenvalueProportions = Array.isArray(result?.result?.model_summary?.eigenvalue_proportions)
     ? result?.result?.model_summary?.eigenvalue_proportions
     : Array.isArray(graphData?.model?.eigenvalue_proportions) ? graphData.model.eigenvalue_proportions : [];
-  const yAxisOptions = axisKeys.filter((key) => key !== xAxis);
+  const plottedXAxis = axisKeys.includes(xAxis) ? xAxis : axisKeys[0];
+  const yAxisOptions = axisKeys.filter((key) => key !== plottedXAxis);
+  const plottedYAxis = yAxisOptions.includes(yAxis) ? yAxis : yAxisOptions[0];
   const plottedCentroids = hasCentroids ? centroids.filter((point: Record<string, any>) => visibleGroups.has(String(point.Pop ?? point.group ?? '?'))) : [];
   const plottedReferenceScores = hasReferenceCanonicalScores ? referenceCanonicalScores.filter((point: Record<string, any>) => visibleGroups.has(String(point.Pop ?? point.group ?? '?'))) : [];
   const visibleGroupLabels = Array.from(visibleGroups).map(String);
   const canonicalRows = canonicalRowsForGroups;
   const canonicalGroupLabels = canonicalGroupLabelsForState;
-  const graphColorMap = buildGraphColorMap(canonicalGroupLabels);
+  const graphColorMap = buildGraphColorMap(canonicalGroupLabels, viewMode);
   const showTwoGroupHistogram = canonicalGroupLabels.length === 2 && hasReferenceCanonicalScores && axisKeys.includes('LD1');
-  const visibleTernaryGroups = canonicalGroupLabels.filter((label) => visibleGroups.has(String(label))).map(String);
-  const hasTernaryPlot = Array.isArray(referencePosteriorProbabilities) && visibleTernaryGroups.length === 3;
+  const showSingleAxisScores = Boolean(imported && !showTwoGroupHistogram && hasReferenceCanonicalScores && axisKeys.length === 1);
+  const orientationMultiplier = canonicalOrientationMultiplier(analysisGroupCount(result), matchFd3AxisDirection);
+  const supportsSexDisplay = ['cranial_fdb_dfa', 'cranial_howells_dfa', 'cranial_international_dfa'].includes(module)
+    && !imported && result?.operation !== 'custom_reference_dfa' && !showTwoGroupHistogram;
+  const sexDisplay = buildCanonicalSexDisplay(hasReferenceCanonicalScores ? referenceCanonicalScores : [], graphData?.reference_canonical_sexes, viewMode);
+  const referenceSexDisplay = supportsSexDisplay && showSexOnly && sexDisplay.available ? sexDisplay : null;
+  const ternaryGroups = fittedTernaryGroups(result);
+  const showTernaryPlot = ternaryGroups?.every((group) => visibleGroups.has(group))
+    && Array.isArray(referencePosteriorProbabilities) && referencePosteriorProbabilities.length > 0;
   const dendrogramCentroids = hasCentroids ? plottedCentroids : [];
-  const hasDendrogramPlot = dendrogramCentroids.length >= 3 || (Array.isArray(pairwiseMahalanobis) && pairwiseMahalanobis.length >= 3);
+  const dendrogramMatrix = Array.isArray(pairwiseMahalanobis)
+    ? pairwiseMahalanobis.filter((row: Record<string, any>) => !imported || visibleGroups.has(String(row.Group ?? row.Pop ?? row.group))) : [];
+  const hasDendrogramPlot = dendrogramCentroids.length >= 3 || dendrogramMatrix.length >= 3;
   const hasThreeDimensionalPlot = hasReferenceCanonicalScores && axisKeys.includes('LD3');
-  const primaryGraphSubtitle = showTwoGroupHistogram
+  const primaryGraphSubtitle = imported ? imported.name : showTwoGroupHistogram
     ? 'DF score histogram'
     : result?.operation === 'custom_reference_dfa'
       ? (String(result?.result?.custom_reference?.reference_label ?? '').trim() || 'Imported reference data')
@@ -3920,12 +4686,12 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
   return (
     <div className={`grid graph-layout ${graphExpanded ? 'fullscreen-graph-layout' : ''}`}>
       <div className="graph-stack">
-        {(hasCentroids || showTwoGroupHistogram) && (
+        {(hasCentroids || showTwoGroupHistogram || showSingleAxisScores) && (
           <section className="panel primary-graph-panel">
             <div className="section-title-row graph-primary-title-row">
               <div>
-                <h3>{showTwoGroupHistogram ? 'Two-group Discriminant Function Results' : result?.operation === 'custom_reference_dfa' ? 'Custom Reference Canonical Plot' : module === 'postcranial_stature' ? 'Postcranial DFA Canonical Plot' : 'Canonical Scatterplot'}</h3>
-                {primaryGraphSubtitle && <span className="graph-title-note">{primaryGraphSubtitle}</span>}
+                <h3>{showTwoGroupHistogram ? 'Two-group Discriminant Function Results' : showSingleAxisScores ? 'Canonical variate scores' : imported ? 'Canonical Variate Plot' : result?.operation === 'custom_reference_dfa' ? 'Custom Reference CVA Plot' : module === 'postcranial_stature' ? 'Postcranial CVA Plot' : 'Canonical Variate Plot'}</h3>
+                {primaryGraphSubtitle && <span className="graph-title-note" data-i18n-skip={imported ? 'true' : undefined}>{primaryGraphSubtitle}</span>}
               </div>
               <button
                 ref={graphExpandButtonRef}
@@ -3942,6 +4708,17 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
                 module={module}
                 colorMap={graphColorMap}
                 caseId={result?.result?.case_id ?? ''}
+                viewMode={viewMode}
+                labels={labels}
+              />
+            ) : showSingleAxisScores ? (
+              <SingleAxisScorePlot
+                referencePoints={plottedReferenceScores}
+                casePoint={hasCaseCanonicalScore ? caseCanonicalScore : null}
+                groups={visibleGroupLabels}
+                labels={labels}
+                colorMap={graphColorMap}
+                orientationMultiplier={orientationMultiplier}
               />
             ) : (
               <CanonicalPlot
@@ -3949,8 +4726,8 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
                 referencePoints={plottedReferenceScores}
                 showReferencePoints={showReferencePoints}
                 casePoint={showCasePoint && hasCaseCanonicalScore ? caseCanonicalScore : null}
-                xAxis={xAxis}
-                yAxis={yAxis}
+                xAxis={plottedXAxis}
+                yAxis={plottedYAxis}
                 showLabels={showLabels}
                 showAxes={showAxes}
                 showCentroids={showCentroids}
@@ -3959,18 +4736,21 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
                 module={module}
                 colorMap={graphColorMap}
                 eigenvalueProportions={eigenvalueProportions}
-                orientationMultiplier={matchFd3AxisDirection ? -1 : 1}
+                orientationMultiplier={orientationMultiplier}
+                viewMode={viewMode}
+                referenceSexDisplay={referenceSexDisplay}
+                labels={labels}
               />
             )}
           </section>
         )}
-        {hasTernaryPlot && (
+        {showTernaryPlot && ternaryGroups && (
           <section className="panel">
             <div className="section-title-row">
               <h3>Ternary Plot</h3>
               {allowDownload && <button className="secondary graph-export-button" onClick={() => downloadSvg('ternary-plot-svg', 'fordisc4_ternary_plot.svg')}>Download SVG</button>}
             </div>
-            <TernaryPlot posteriorRows={referencePosteriorProbabilities} casePosterior={casePosteriorProbabilities} groups={visibleTernaryGroups} module={module} colorMap={graphColorMap} />
+            <TernaryPlot posteriorRows={referencePosteriorProbabilities} casePosterior={casePosteriorProbabilities} groups={ternaryGroups} module={module} colorMap={graphColorMap} viewMode={viewMode} labels={labels} />
           </section>
         )}
         {hasDendrogramPlot && (
@@ -3979,7 +4759,7 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
               <h3>Dendrogram of Group Relationships</h3>
               {allowDownload && <button className="secondary graph-export-button" onClick={() => downloadSvg('dendrogram-plot-svg', 'fordisc4_dendrogram.svg')}>Download SVG</button>}
             </div>
-            <DendrogramPlot matrixRows={Array.isArray(pairwiseMahalanobis) ? pairwiseMahalanobis : []} centroids={dendrogramCentroids} module={module} colorMap={graphColorMap} />
+            <DendrogramPlot matrixRows={dendrogramMatrix} centroids={dendrogramCentroids} module={module} colorMap={graphColorMap} labels={labels} />
           </section>
         )}
         {hasThreeDimensionalPlot && (
@@ -3988,7 +4768,7 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
               <h3>3D Canonical Plot</h3>
               {allowDownload && <button className="secondary graph-export-button" onClick={() => downloadSvg('canonical-3d-plot-svg', 'fordisc4_3d_canonical_plot.svg')}>Download SVG</button>}
             </div>
-            <Canonical3DPlot centroids={plottedCentroids} referencePoints={plottedReferenceScores} casePoint={showCasePoint && hasCaseCanonicalScore ? caseCanonicalScore : null} module={module} colorMap={graphColorMap} orientationMultiplier={matchFd3AxisDirection ? -1 : 1} />
+            <Canonical3DPlot centroids={plottedCentroids} referencePoints={plottedReferenceScores} casePoint={showCasePoint && hasCaseCanonicalScore ? caseCanonicalScore : null} module={module} colorMap={graphColorMap} orientationMultiplier={orientationMultiplier} viewMode={viewMode} referenceSexDisplay={referenceSexDisplay} labels={labels} />
           </section>
         )}
         {hasStatureGraph && (
@@ -4023,22 +4803,22 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
           </section>
         )}
       </div>
-      {(hasCentroids || showTwoGroupHistogram) && (
+      {(hasCentroids || showTwoGroupHistogram || showSingleAxisScores) && (
         <section className="panel graph-controls-panel">
           <h3>Graph controls</h3>
           {showTwoGroupHistogram ? (
             <label className="field-label">Bin width
               <input value={histogramBinWidth} onChange={(event) => setHistogramBinWidth(event.target.value)} inputMode="decimal" />
             </label>
-          ) : (
+          ) : !showSingleAxisScores && (
             <>
               <label className="field-label">X axis
-                <select value={xAxis} onChange={(event) => setXAxis(event.target.value)}>
+                <select value={plottedXAxis} onChange={(event) => setXAxis(event.target.value)}>
                   {axisKeys.map((key) => <option key={key} value={key}>{canonicalAxisDisplayLabel(key, eigenvalueProportions)}</option>)}
                 </select>
               </label>
               <label className="field-label">Y axis
-                <select value={yAxis} onChange={(event) => setYAxis(event.target.value)}>
+                <select value={plottedYAxis} onChange={(event) => setYAxis(event.target.value)}>
                   {yAxisOptions.map((key) => <option key={key} value={key}>{canonicalAxisDisplayLabel(key, eigenvalueProportions)}</option>)}
                 </select>
               </label>
@@ -4052,15 +4832,28 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
               </label>
               <label className="toggle-row">
                 <input type="checkbox" checked={showEllipses} onChange={(event) => setShowEllipses(event.target.checked)} />
-                <span>Show population ellipses</span>
+                <span>{imported ? 'Show group ellipses' : 'Show population ellipses'}</span>
               </label>
-              <label className="toggle-row">
-                <input type="checkbox" checked={matchFd3AxisDirection} onChange={(event) => setMatchFd3AxisDirection(event.target.checked)} />
-                <span>FD3 axis orientation</span>
-              </label>
+              {supportsSexDisplay && (
+                <>
+                  <label className="toggle-row">
+                    <input type="checkbox" checked={Boolean(referenceSexDisplay)} disabled={!sexDisplay.available} onChange={(event) => setShowSexOnly(event.target.checked)} aria-describedby="canonical-sex-display-note" />
+                    <span>Show sex only</span>
+                  </label>
+                  <p id="canonical-sex-display-note" className="helper-text">{referenceSexDisplay
+                    ? 'Reference points colored by sex; population summaries unchanged.'
+                    : !sexDisplay.available ? 'Sex information is unavailable for this result. Re-run the analysis to enable this display.' : ''}</p>
+                </>
+              )}
             </>
           )}
-          {allowDownload && <button className="secondary graph-download-button" onClick={() => downloadSvg('canonical-plot-svg', 'fordisc4_canonical_plot.svg')}>Download DFA SVG</button>}
+          {analysisGroupCount(result) >= 3 && (
+            <label className="toggle-row">
+              <input type="checkbox" checked={matchFd3AxisDirection} onChange={(event) => onMatchFd3AxisDirectionChange(event.target.checked)} />
+              <span>{imported ? 'Reverse axes' : 'FD3 axis orientation'}</span>
+            </label>
+          )}
+          {allowDownload && <button className="secondary graph-download-button" onClick={() => downloadSvg('canonical-plot-svg', 'fordisc4_canonical_plot.svg')}>Download {showTwoGroupHistogram ? 'DFA' : 'CVA'} SVG</button>}
           <div className="graph-group-list">
             <strong>Group visibility</strong>
             {canonicalRows.filter((point: Record<string, any>, index: number, rows: Array<Record<string, any>>) => {
@@ -4072,7 +4865,7 @@ function GraphScreen({ result, module, allowDownload, statureUnits }: { result: 
                 <label key={label} className="toggle-row compact-toggle group-color-toggle">
                   <input type="checkbox" checked={visibleGroups.has(label)} onChange={() => toggleGraphGroup(label)} />
                   <span className="group-color-swatch" style={{ backgroundColor: graphColorFor(label, module, graphColorMap) }} aria-hidden="true" />
-                  <span>{label}</span>
+                  <span data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, label)}</span>
                 </label>
               );
             })}
@@ -4099,6 +4892,13 @@ function HelpScreen({ document, loading, error }: { document: HelpDocument | nul
         <div>
           <p className="options-kicker">FORDISC 4.0</p>
           <h3>Help</h3>
+          <div className="help-release-info">
+            {document?.version && <span><span>Version</span> {document.version}</span>}
+            <a href="/release-notes" target="_blank" rel="noopener noreferrer">
+              <span>Release notes</span>
+              <span className="sr-only"> (opens in a new tab)</span>
+            </a>
+          </div>
           {activeQuery && !loading && !error && (
             <p className="help-search-summary">Showing {visibleSections.length} matching section{visibleSections.length === 1 ? '' : 's'}; matched terms are highlighted.</p>
           )}
@@ -4179,6 +4979,11 @@ function renderHelpLines(lines: string[], query = '') {
       blocks.push(<h4 key={`h-${index}`}>{highlightText(trimmed.replace(/^###\s+/, ''), query)}</h4>);
       return;
     }
+    if (trimmed.startsWith('#### ')) {
+      flushList();
+      blocks.push(<h5 key={`h-${index}`}>{highlightText(trimmed.replace(/^####\s+/, ''), query)}</h5>);
+      return;
+    }
     if (trimmed.startsWith('- ')) {
       listItems.push(trimmed.replace(/^-\s+/, ''));
       return;
@@ -4215,8 +5020,17 @@ function highlightText(text: string, query = '') {
   ));
 }
 
-function ExportScreen({ interfaceLanguage, result, selectedModule, caseId, runLogEntries, analystName, onAnalystNameChange, sortGroupsMode, classificationMatrixMode, typicalityDisplay, statureUnits, transformationMode, stepwiseMode, stepwiseMinVariables, stepwiseMaxVariables, stepwiseThreshold, stepwiseTurbo, stepwiseWeighting, classifyOnlyIfTypF, classifyOnlyIfTypFThreshold, classifyCase, classificationRateMode, checkMeasurementErrors, outlierDetectionThreshold, nearestNeighborCount, excludeIdsText }: { interfaceLanguage: InterfaceLanguage; result: AnalyzeResponse | null; selectedModule: ModuleId; caseId: string; runLogEntries: RunLogEntry[]; analystName: string; onAnalystNameChange: (value: string) => void; sortGroupsMode: SortGroupsMode; classificationMatrixMode: ClassificationMatrixMode; typicalityDisplay: TypicalityDisplaySettings; statureUnits: StatureUnits; transformationMode: TransformationMode; stepwiseMode: StepwiseMode; stepwiseMinVariables: string; stepwiseMaxVariables: string; stepwiseThreshold: string; stepwiseTurbo: boolean; stepwiseWeighting: StepwiseWeighting; classifyOnlyIfTypF: boolean; classifyOnlyIfTypFThreshold: string; classifyCase: boolean; classificationRateMode: ClassificationRateMode; checkMeasurementErrors: boolean; outlierDetectionThreshold: string; nearestNeighborCount: string; excludeIdsText: string }) {
-  const reportOptions = { interfaceLanguage, sortGroupsMode, classificationMatrixMode, typicalityDisplay, statureUnits, transformationMode, checkMeasurementErrors, outlierDetectionThreshold, nearestNeighborCount, excludeIdsText, analystName, stepwiseMode, stepwiseMinVariables, stepwiseMaxVariables, stepwiseThreshold, stepwiseTurbo, stepwiseWeighting, classifyOnlyIfTypF, classifyOnlyIfTypFThreshold, classifyCase, classificationRateMode };
+function ExportScreen(
+  { result, selectedModule, caseId, runLogEntries, onAnalystNameChange, ...reportOptions }:
+  ReportOptions & {
+    result: AnalyzeResponse | null;
+    selectedModule: ModuleId;
+    caseId: string;
+    runLogEntries: RunLogEntry[];
+    onAnalystNameChange: (value: string) => void;
+  }
+) {
+  const { interfaceLanguage, analystName, sortGroupsMode, classificationMatrixMode, typicalityDisplay, statureUnits } = reportOptions;
   const currentDisplaySettings: CaseReportDisplaySettings = { sortGroupsMode, classificationMatrixMode, typicalityDisplay, statureUnits };
   const caseAnalyses = collectLatestCaseReportAnalyses(runLogEntries, result, selectedModule, currentDisplaySettings);
   const reportAvailable = caseAnalyses.length > 0;
@@ -4227,7 +5041,7 @@ function ExportScreen({ interfaceLanguage, result, selectedModule, caseId, runLo
         <label className="field-label report-analyst-field">Analyst name
           <input value={analystName} onChange={(event) => onAnalystNameChange(event.target.value)} placeholder="e.g. RLJ, R. Jantz, or Richard Jantz" />
         </label>
-        <p className="helper-text">The Case Report summarizes the latest completed FDB, Howells, Postcranial DFA, and Stature results for this case. The Run Log remains the complete chronological record.</p>
+        <p className="helper-text">The Case Report summarizes the latest completed analysis for each reference source and method. The Run Log contains every completed run in order.</p>
         <p className="helper-text">Download Case Report opens a print-ready view. Choose Save as PDF in the browser print dialog.</p>
         <div className="toolbar export-toolbar">
           <button className="secondary emphasized-export" disabled={!reportAvailable} onClick={() => printCaseReportHtml(result, selectedModule, runLogEntries, caseId, reportOptions)}>Download Case Report</button>
@@ -4238,10 +5052,10 @@ function ExportScreen({ interfaceLanguage, result, selectedModule, caseId, runLo
   );
 }
 
-function MeasurementChecksTable({ rows }: { rows: Array<Record<string, any>> }) {
+function MeasurementChecksTable({ rows, showWeights, shapeScale }: { rows: Array<Record<string, any>>; showWeights: boolean; shapeScale: boolean }) {
   if (!rows.length) return null;
   const groupColumns = Array.from(new Set(rows.flatMap((row) => Object.keys(row.group_means ?? {}))));
-  const hasWeights = rows.some((row) => row.df_weight !== null && row.df_weight !== undefined);
+  const hasWeights = showWeights && rows.some((row) => row.df_weight !== null && row.df_weight !== undefined);
   const hasGroupImportance = rows.some((row) => row.relative_group_importance_percent !== null && row.relative_group_importance_percent !== undefined);
   const hasCaseImportance = rows.some((row) => row.relative_case_importance_percent !== null && row.relative_case_importance_percent !== undefined);
   return (
@@ -4249,6 +5063,7 @@ function MeasurementChecksTable({ rows }: { rows: Array<Record<string, any>> }) 
       <div className="section-title-row simple-title-row">
         <h3>Measurement Checks</h3>
       </div>
+      {shapeScale && <p className="helper-text">{SHAPE_MEASUREMENT_CHECKS_NOTE}</p>}
       <div className="scroll-table">
         <table className="measurement-check-table fd3-measurement-check-table">
           <caption className="sr-only">Measurement Checks</caption>
@@ -4286,16 +5101,18 @@ function MeasurementChecksTable({ rows }: { rows: Array<Record<string, any>> }) 
   );
 }
 
-function sortedRelationshipRows(rows: Array<Record<string, any>>, sortGroupsMode: SortGroupsMode) {
+function sortedRelationshipRows(rows: Array<Record<string, any>>, sortGroupsMode: SortGroupsMode, labels?: ImportedDisplayLabels) {
+  const groupName = (row: Record<string, any>) => labelForDatasetCode(labels, String(row.group ?? ''));
   return sortGroupsMode === 'group_name'
-    ? [...rows].sort((a, b) => String(a.group ?? '').localeCompare(String(b.group ?? ''), undefined, { numeric: true, sensitivity: 'base' }))
+    ? [...rows].sort((a, b) => groupName(a).localeCompare(groupName(b), undefined, { numeric: true, sensitivity: 'base' }))
     : [...rows].sort((a, b) => Number(a.d_squared ?? 0) - Number(b.d_squared ?? 0));
 }
 
-function RelationshipTable({ rows, sortGroupsMode, typicalityDisplay }: { rows: Array<Record<string, any>>; sortGroupsMode: SortGroupsMode; typicalityDisplay: TypicalityDisplaySettings }) {
+function RelationshipTable({ rows, sortGroupsMode, typicalityDisplay, labels, classifiedGroup }: { rows: Array<Record<string, any>>; sortGroupsMode: SortGroupsMode; typicalityDisplay: TypicalityDisplaySettings; labels?: ImportedDisplayLabels; classifiedGroup?: string | null }) {
   if (!rows.length) return null;
   const topGroup = String(rows[0]?.group ?? '');
-  const sortedRows = sortedRelationshipRows(rows, sortGroupsMode);
+  const assignedGroup = classifiedGroup === undefined ? topGroup : classifiedGroup;
+  const sortedRows = sortedRelationshipRows(rows, sortGroupsMode, labels);
   const rankedValue = (row: Record<string, any>) => {
     const rank = row.typicality_rank && row.typicality_rank_denominator ? ` (${row.typicality_rank}/${row.typicality_rank_denominator})` : '';
     return <><TypicalityValue value={row.typicality_ranked} />{rank}</>;
@@ -4335,8 +5152,8 @@ function RelationshipTable({ rows, sortGroupsMode, typicalityDisplay }: { rows: 
               const isTop = String(row.group ?? '') === topGroup;
               return (
                 <tr key={rowIndex} className={isTop ? 'top-row' : ''}>
-                  <th scope="row">{row.group ?? '—'}</th>
-                  <td className="classified-into-cell">{isTop ? <strong>{topGroup}</strong> : ''}</td>
+                  <th scope="row" data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, String(row.group ?? '—'))}</th>
+                  <td className="classified-into-cell" data-i18n-skip={labels ? 'true' : undefined}>{assignedGroup && assignedGroup === row.group ? <strong>{labelForDatasetCode(labels, assignedGroup)}</strong> : ''}</td>
                   <td>{formatNumber(row.d_squared)}</td>
                   <td className="probability-cell posterior-cell">{formatProbability(row.posterior_probability)}</td>
                   {typicalityDisplay.f && <td className="probability-cell"><TypicalityValue value={row.typicality_f} /></td>}
@@ -4549,23 +5366,50 @@ function classificationMatrixTotalLine(classificationOrRows: Record<string, any>
   return classificationMatrixTotalLineFromRows(Array.isArray(classificationOrRows) ? classificationOrRows : [], rateMethod);
 }
 
-function ClassificationMatrixTable({ classification, rows, mode, rateMethod }: { classification?: Record<string, any>; rows?: Array<Record<string, any>>; mode: ClassificationMatrixMode; rateMethod?: string }) {
+function useResultTablePage(total: number, columns: number, imported: boolean) {
+  const [rowPage, setPage] = useState(0);
+  // Bound imported table rendering while retaining all rows in the results and exports.
+  const pageSize = imported ? Math.max(1, Math.min(250, Math.floor(5000 / Math.max(columns, 1)))) : Math.max(total, 1);
+  const pageCount = Math.ceil(total / pageSize);
+  const page = Math.min(rowPage, Math.max(pageCount - 1, 0));
+  const offset = page * pageSize;
+  return { page, pageCount, offset, end: Math.min(offset + pageSize, total), total, setPage };
+}
+
+function ResultTablePageControls({ title, pagination }: { title: string; pagination: ReturnType<typeof useResultTablePage> }) {
+  const { page, pageCount, offset, end, total, setPage } = pagination;
+  if (pageCount <= 1) return null;
+  return (
+    <div className="table-actions" role="group" aria-label={`${title} page controls`}>
+      <span className="helper-text" role="status">Rows {offset + 1}–{end} of {total}</span>
+      <button type="button" className="secondary compact-action" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</button>
+      <button type="button" className="secondary compact-action" disabled={page >= pageCount - 1} onClick={() => setPage(page + 1)}>Next</button>
+    </div>
+  );
+}
+
+function ClassificationMatrixTable({ classification, rows, mode, rateMethod, labels }: { classification?: Record<string, any>; rows?: Array<Record<string, any>>; mode: ClassificationMatrixMode; rateMethod?: string; labels?: ImportedDisplayLabels }) {
   const displayRows = classification ? classificationMatrixRowsForDisplay(classification, mode) : classificationMatrixFd3Rows(rows ?? [], mode);
-  if (!displayRows.length) return null;
   const columns = Object.keys(displayRows[0] ?? {});
+  const pagination = useResultTablePage(displayRows.length, columns.length, Boolean(labels));
+  if (!displayRows.length) return null;
+  const visibleRows = pagination.pageCount > 1 ? displayRows.slice(pagination.offset, pagination.end) : displayRows;
   const groupColumns = columns.filter((column) => !['From Group', 'Total Number', 'Correct'].includes(column));
+  const groupColumnNames = new Set(groupColumns);
   const totalLine = classification ? classificationMatrixTotalLine(classification, rateMethod) : classificationMatrixTotalLine(displayRows, rateMethod);
+  const title = mode === 'percentages' ? 'Classification Matrix (%)' : 'Classification Matrix';
   const cellClass = (column: string) => {
     if (column === 'Total Number') return 'fd3-matrix-total-number';
-    if (groupColumns.includes(column)) return 'fd3-matrix-group-value';
+    if (groupColumnNames.has(column)) return 'fd3-matrix-group-value';
     if (column === 'Correct') return 'fd3-matrix-correct';
     return '';
   };
   return (
     <section className="panel table-panel classification-matrix-panel">
       <div className="section-title-row simple-title-row">
-        <h3>{mode === 'percentages' ? 'Classification Matrix (%)' : 'Classification Matrix'}</h3>
+        <h3>{title}</h3>
       </div>
+      <ResultTablePageControls title={title} pagination={pagination} />
       <div className="scroll-table">
         <table className="generic-table fd3-classification-matrix-table">
           <caption className="sr-only">{mode === 'percentages' ? 'Classification Matrix percentages' : 'Classification Matrix counts'}</caption>
@@ -4576,13 +5420,13 @@ function ClassificationMatrixTable({ classification, rows, mode, rateMethod }: {
               <th scope="colgroup" className="fd3-matrix-into-group-header" colSpan={Math.max(groupColumns.length, 1)}>Into Group {mode === 'percentages' ? '(%)' : '(counts)'}</th>
               <th scope="col" rowSpan={2}>Correct</th>
             </tr>
-            <tr>{groupColumns.map((column) => <th scope="col" key={column} className="fd3-matrix-group-value">{column}</th>)}</tr>
+            <tr>{groupColumns.map((column) => <th scope="col" key={column} className="fd3-matrix-group-value" data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, column)}</th>)}</tr>
           </thead>
           <tbody>
-            {displayRows.map((row, rowIndex) => (
-              <tr key={rowIndex}>
+            {visibleRows.map((row, rowIndex) => (
+              <tr key={pagination.offset + rowIndex}>
                 {columns.map((column) => column === 'From Group'
-                  ? <th scope="row" key={`${rowIndex}-${column}`} className={cellClass(column)}>{formatCell(row[column])}</th>
+                  ? <th scope="row" key={`${rowIndex}-${column}`} className={cellClass(column)} data-i18n-skip={labels ? 'true' : undefined}>{formatCell(importedTableCellLabel(labels, column, row[column]))}</th>
                   : <td key={`${rowIndex}-${column}`} className={cellClass(column)}>{formatCell(row[column])}</td>)}
               </tr>
             ))}
@@ -4617,29 +5461,37 @@ function referenceRowHasOutlierFlag(row: Record<string, any>) {
   });
 }
 
-function GenericTable({ title, rows, statureUnits = 'in' }: { title: string; rows: Array<Record<string, any>>; statureUnits?: StatureUnits }) {
+function GenericTable({ title, rows, statureUnits = 'in', labels, statureLevel }: { title: string; rows: Array<Record<string, any>>; statureUnits?: StatureUnits; labels?: ImportedDisplayLabels; statureLevel?: number }) {
+  const columns = Object.keys(rows[0] ?? {}).filter((column) => !column.startsWith('__'));
+  const pagination = useResultTablePage(rows.length, columns.length, Boolean(labels));
   if (!rows.length) return null;
-  const columns = Object.keys(rows[0]).filter((column) => !column.startsWith('__'));
+  const visibleRows = pagination.pageCount > 1 ? rows.slice(pagination.offset, pagination.end) : rows;
   const compactJackknife = /^Jackknifed VCVM/i.test(title);
   const allRowsAreOutliers = /^Reference Outliers/i.test(title);
+  const heading = (column: string) => {
+    const label = labelForDatasetCode(labels, column);
+    return label !== column ? label : compactJackknife ? compactTableHeader(column) : statureAwareTableHeader(title, column, statureUnits, statureLevel);
+  };
+  const cell = (column: string, value: unknown) => formatTableCell(title, column, importedTableCellLabel(labels, column, value), statureUnits);
   return (
     <section className={`panel table-panel${compactJackknife ? ' compact-vcvm-panel' : ''}`}>
       <div className="section-title-row simple-title-row">
         <h3>{title}</h3>
         {isStatureTableTitle(title) && <span className="stature-table-unit">Displayed in {statureUnitLongLabel(statureUnits)}</span>}
       </div>
+      <ResultTablePageControls title={title} pagination={pagination} />
       <div className="scroll-table">
         <table className={compactJackknife ? 'compact-vcvm-table' : undefined}>
           <caption className="sr-only">{title}</caption>
-          <thead><tr>{columns.map((column) => <th scope="col" key={column}>{compactJackknife ? compactTableHeader(column) : statureAwareTableHeader(title, column, statureUnits)}</th>)}</tr></thead>
+          <thead><tr>{columns.map((column) => <th scope="col" key={column} data-i18n-skip={labelForDatasetCode(labels, column) !== column ? 'true' : undefined}>{heading(column)}</th>)}</tr></thead>
           <tbody>
-            {rows.map((row, rowIndex) => {
+            {visibleRows.map((row, rowIndex) => {
               const outlierRow = allRowsAreOutliers || referenceRowHasOutlierFlag(row);
               return (
-                <tr key={rowIndex} className={outlierRow ? 'reference-outlier-row' : undefined}>
+                <tr key={pagination.offset + rowIndex} className={outlierRow ? 'reference-outlier-row' : undefined}>
                   {columns.map((column, columnIndex) => columnIndex === 0
-                    ? <th scope="row" key={column}>{formatTableCell(title, column, row[column], statureUnits)}</th>
-                    : <td key={column}>{formatTableCell(title, column, row[column], statureUnits)}</td>)}
+                    ? <th scope="row" key={column} data-i18n-skip={labels ? 'true' : undefined}>{cell(column, row[column])}</th>
+                    : <td key={column} data-i18n-skip={labels ? 'true' : undefined}>{cell(column, row[column])}</td>)}
                 </tr>
               );
             })}
@@ -4650,8 +5502,108 @@ function GenericTable({ title, rows, statureUnits = 'in' }: { title: string; row
   );
 }
 
+function referenceCoverageRecords(coverage: Record<string, any>, key: string): Array<Record<string, any>> {
+  if (Array.isArray(coverage[key])) return coverage[key].filter((item: any) => item && typeof item === 'object');
+  const warnings = Array.isArray(coverage.warnings) ? coverage.warnings : [];
+  return warnings.flatMap((warning: Record<string, any>) => Array.isArray(warning?.[key]) ? warning[key] : []);
+}
+
+function referenceMeasurementTitle(detail: Record<string, any>) {
+  const variable = String(detail.variable ?? '').trim();
+  const name = String(detail.display_name ?? '').trim();
+  return variable && name && variable !== name ? `${variable} — ${name}` : variable || name || 'Measurement';
+}
+
+function referenceMeasurementReason(detail: Record<string, any>) {
+  return detail.variable === 'MOW' && detail.reason_code === 'outside_standard_candidate_pool'
+    ? 'Omitted to increase the usable reference sample.' : detail.reason;
+}
+
+function referenceCoverageMessage(warning: Record<string, any>) {
+  // Keep saved-run copy consistent without changing the stored warning.
+  if (warning.message === 'Standard measurement selection excluded the measurements listed below. Usable reference counts are shown for the retained measurements.') {
+    return 'Standard measurement selection excluded the measurements listed below.';
+  }
+  if (warning.message === 'The retained measurements limit the complete reference sample in one or more selected groups. Review the usable counts before interpreting results.') {
+    return 'The retained measurements limit the complete reference sample in one or more selected groups.';
+  }
+  return warning.message;
+}
+
+function ReferenceGroupCounts({ counts, label }: { counts: unknown; label: string }) {
+  const entries = counts && typeof counts === 'object' && !Array.isArray(counts)
+    ? Object.entries(counts).filter(([, count]) => typeof count === 'number' && Number.isFinite(count) && count >= 0)
+    : [];
+  if (!entries.length) return null;
+  const list = <dl className="reference-group-counts">{entries.map(([group, count]) => <div key={group}><dt>{group}</dt><dd>{String(count)}</dd></div>)}</dl>;
+  return (
+    <div className="reference-count-block">
+      <p>{label}</p>
+      {entries.length > 10 ? <details className="reference-availability-disclosure"><summary>Reference counts by group ({entries.length})</summary>{list}</details> : list}
+    </div>
+  );
+}
+
+function ReferenceCoverageDetails({ coverage, blocked = false }: { coverage: Record<string, any>; blocked?: boolean }) {
+  const warnings = Array.isArray(coverage.warnings) ? coverage.warnings : [];
+  const excluded = referenceCoverageRecords(coverage, 'excluded_measurements');
+  const limiting = referenceCoverageRecords(coverage, 'limiting_measurements');
+  const countsWarning = warnings.find((warning: Record<string, any>) => warning?.complete_counts_by_group || warning?.full_complete_counts_by_group);
+  const counts = coverage.complete_counts_by_group ?? coverage.full_complete_counts_by_group
+    ?? countsWarning?.complete_counts_by_group ?? countsWarning?.full_complete_counts_by_group;
+  const countsLabel = coverage.counts_label ?? countsWarning?.counts_label ?? 'Reference individuals complete for the measurements in this check';
+  const minimumComplete = coverage.minimum_complete_rows_per_group ?? countsWarning?.minimum_complete_rows_per_group ?? 2;
+  return (
+    <div className="reference-availability-details">
+      {excluded.length > 0 && (
+        <div className="reference-excluded-measurements">
+          <strong>Measurements omitted from this analysis</strong>
+          <div className="coverage-detail-list">
+            {excluded.map((item, index) => (
+              <div className="coverage-detail-row reference-measurement-detail" key={`${item.variable ?? 'excluded'}-${index}`}>
+                <strong>{referenceMeasurementTitle(item)}</strong>
+                {referenceMeasurementReason(item) && <span>{referenceMeasurementReason(item)}</span>}
+                {Array.isArray(item.groups_below_threshold) && item.groups_below_threshold.length > 0 && (
+                  <span><span>Groups below the minimum:</span>{' '}{item.groups_below_threshold.map((group: string) => typeof item.complete_counts_by_group?.[group] === 'number' ? `${group} (${item.complete_counts_by_group[group]})` : group).join(', ')}
+                    {typeof item.threshold === 'number' && <>. <span>Minimum recorded values:</span> {item.threshold}</>}
+                  </span>
+                )}
+                <ReferenceGroupCounts counts={item.complete_counts_by_group} label="Recorded reference values for this measurement" />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {blocked && <ReferenceGroupCounts counts={counts} label={String(countsLabel)} />}
+      {limiting.length > 0 ? (
+        <details className="reference-availability-disclosure" open={blocked || limiting.length <= 3}>
+          <summary>Measurement details ({limiting.length})</summary>
+          <div className="coverage-detail-list">
+            {limiting.map((item, index) => {
+              const groupsBelowMinimum = item.groups_below_minimum_complete_rows ?? item.groups_with_fewer_than_two_complete_rows;
+              const minimumLabel = minimumComplete === 2
+                ? 'Groups with fewer than two recorded values'
+                : `Groups with fewer than ${minimumComplete} recorded values`;
+              return (
+                <div className="coverage-detail-row reference-measurement-detail" key={`${item.variable ?? 'limiting'}-${index}`}>
+                  <strong>{referenceMeasurementTitle(item)}</strong>
+                  <ReferenceGroupCounts counts={item.complete_counts_by_group} label="Recorded reference values for this measurement" />
+                  <span>{minimumLabel}: {(Array.isArray(groupsBelowMinimum) ? groupsBelowMinimum : []).join(', ') || 'none'}</span>
+                  <span>Groups restored if omitted: {(Array.isArray(item.groups_gained_if_omitted) ? item.groups_gained_if_omitted : []).join(', ') || 'none'}</span>
+                  <span>Additional usable individuals if omitted: {item.complete_rows_gained_if_omitted ?? 0}</span>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      ) : blocked && (!Array.isArray(coverage.retained_variables) || coverage.retained_variables.length > 0) && (
+        <p>No single limiting measurement was identified. Missing values across the measurement combination can leave too few complete reference individuals.</p>
+      )}
+    </div>
+  );
+}
+
 function Warnings({ result }: { result: Record<string, any> }) {
-  const [showAllCoverage, setShowAllCoverage] = useState(false);
   const [showAllRanges, setShowAllRanges] = useState(false);
   const inputWarnings = result.input_validation?.warnings ?? [];
   const coverageWarnings = inputWarnings.filter((warning: Record<string, any>) => warning.type === 'reference_coverage_limited_measurements');
@@ -4663,9 +5615,10 @@ function Warnings({ result }: { result: Record<string, any> }) {
   const representationWarning = result.case_representation_warning;
   const classificationSafeguard = result.classification_safeguard;
   const removedMeasurements = Array.isArray(result.measurements_removed) ? result.measurements_removed : [];
+  const explainedRemovals = new Set(coverageWarnings.flatMap((warning: Record<string, any>) => referenceCoverageRecords(warning, 'excluded_measurements').map((item) => String(item.variable ?? '').toUpperCase())));
+  const otherRemovedMeasurements = removedMeasurements.filter((variable: any) => !explainedRemovals.has(String(variable).toUpperCase()));
   const detectedCount = result.outliers?.detected_count ?? result.extended_results?.outliers?.detected_count;
   const excludedCount = result.outliers?.excluded_count ?? 0;
-  const coverageDetails = coverageWarnings.flatMap((warning: Record<string, any>) => Array.isArray(warning.limiting_measurements) ? warning.limiting_measurements : []);
   if (!inputWarnings.length && !inputErrors.length && !outlierWarning && !representationWarning && !classificationSafeguard?.triggered && !measurementCheckSkipped && removedMeasurements.length === 0) return null;
   const visibleRanges = showAllRanges ? rangeWarnings : rangeWarnings.slice(0, 5);
   return (
@@ -4692,11 +5645,11 @@ function Warnings({ result }: { result: Record<string, any> }) {
             <p>Measurement range checking was skipped for this analysis.</p>
           </div>
         )}
-        {removedMeasurements.length > 0 && (
+        {otherRemovedMeasurements.length > 0 && (
           <div className="warning-card">
             <strong>Measurements removed</strong>
-            <p>{removedMeasurements.join(', ')}</p>
-            <small>Removed during DFA because the selected reference groups had insufficient complete sample sizes.</small>
+            <p>{otherRemovedMeasurements.join(', ')}</p>
+            <small>Removed during {analysisMethodShort(analysisResultGroupCount(result))} because the selected reference groups had insufficient complete sample sizes.</small>
           </div>
         )}
         {outlierWarning && (
@@ -4715,27 +5668,8 @@ function Warnings({ result }: { result: Record<string, any> }) {
         ))}
         {coverageWarnings.length > 0 && (
           <div className="warning-card reference-coverage-card">
-            <strong>Reference sample coverage</strong>
-            {coverageWarnings.map((warning: Record<string, any>, index: number) => <p key={index}>{warning.message}</p>)}
-            {coverageDetails.length > 0 && (
-              <>
-                <button type="button" className="warning-expand-button" onClick={() => setShowAllCoverage((value) => !value)} aria-expanded={showAllCoverage}>
-                  {showAllCoverage ? 'Hide details' : `Show all details (${coverageDetails.length})`}
-                </button>
-                {showAllCoverage && (
-                  <div className="coverage-detail-list">
-                    {coverageDetails.map((detail: Record<string, any>, index: number) => (
-                      <div className="coverage-detail-row" key={`${detail.variable ?? 'variable'}-${index}`}>
-                        <strong>{detail.variable ?? '—'}</strong>
-                        <span>Sparse groups: {(detail.groups_with_fewer_than_two_complete_rows ?? []).join(', ') || 'none'}</span>
-                        <span>Groups restored if omitted: {(detail.groups_gained_if_omitted ?? []).join(', ') || 'none'}</span>
-                        <span>Complete rows gained: {detail.complete_rows_gained_if_omitted ?? 0}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+            <strong>Reference data availability</strong>
+            {coverageWarnings.map((warning: Record<string, any>, index: number) => <div key={index}><p>{referenceCoverageMessage(warning)}</p><ReferenceCoverageDetails coverage={warning} /></div>)}
           </div>
         )}
         {rangeWarnings.length > 0 && (
@@ -4795,10 +5729,15 @@ function ApiErrorPanel({ error, onOpenMeasurements, onOpenGroups }: { error: Rec
         </div>
       )}
       {referenceCoverage && (
-        <div className="error-detail-card">
-          <strong>Reference sample coverage</strong>
+        <div className="error-detail-card reference-coverage-card">
+          <strong>Reference data availability</strong>
           <p>{detail?.message ?? error.message}</p>
           {Array.isArray(referenceCoverage.warnings) && referenceCoverage.warnings.map((warning: Record<string, any>, index: number) => <p key={index}>{warning.message}</p>)}
+          <ReferenceCoverageDetails coverage={referenceCoverage} blocked />
+          <div className="table-actions reference-availability-actions">
+            {onOpenMeasurements && <button type="button" className="secondary" onClick={onOpenMeasurements}>Review Measurements</button>}
+            {onOpenGroups && <button type="button" className="secondary" onClick={onOpenGroups}>Review Groups</button>}
+          </div>
         </div>
       )}
     </section>
@@ -4932,10 +5871,12 @@ function StatureIntervalPlot({ rows, statureUnits }: { rows: Array<Record<string
   );
 }
 
-// LaCroixColoR::Apricot leads the sequence. Together with the custom extension,
-// 64 non-repeating slots cover the largest built-in 58-group Howells analysis.
+// LaCroixColoR::Apricot leads the sequence, reordered so the first two group
+// assignments use the clearly separated red and teal rather than red and orange.
+// Together with the custom extension, 64 non-repeating slots cover the largest
+// built-in 58-group Howells analysis.
 const GRAPH_PALETTE = [
-  '#D72000', '#EE6100', '#FFAD0A', '#1BB6AF', '#9093A2', '#132157',
+  '#D72000', '#1BB6AF', '#FFAD0A', '#132157', '#EE6100', '#9093A2',
   '#6F2DBD', '#009E73', '#D81B60', '#56B4E9', '#8C564B', '#8BD646',
   '#CC79A7', '#004D40', '#7A9132', '#E76F51', '#0072B2', '#5C363A',
   '#A78BFA', '#2CA25F', '#A64B00', '#364FC7', '#782717', '#D276E5',
@@ -4948,7 +5889,25 @@ const GRAPH_PALETTE = [
   '#ADE576', '#0E29B4', '#E49D11', '#85A0D6'
 ];
 
-type GraphColorMap = ReadonlyMap<string, string>;
+const COLOR_VISION_GRAPH_PALETTE = [
+  '#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00', '#6A3D9A',
+  '#4D4D4D', '#56B4E9', '#A61C3C', '#1B7F79', '#8C564B', '#3B5B92',
+  '#7A5195', '#B79F00', '#2F4B7C', '#6B8E23', '#C44E52', '#008B8B',
+  '#8A2BE2', '#8B4513', '#005A9C', '#A0522D', '#006400', '#7B2D43'
+];
+
+const SOFT_MIDNIGHT_GRAPH_PALETTE = [
+  '#63B3ED', '#F6C177', '#E879A9', '#7FCF9B', '#B8A1E3', '#E89B72',
+  '#71C4C6', '#CBD5E1', '#66C2A5', '#E77C7C', '#E6C95C', '#92C7B3',
+  '#8FB3E1', '#D7A0BE', '#BDA6D8', '#DFA66E'
+];
+
+type GraphColorMap = {
+  colors: ReadonlyMap<string, string>;
+  indices: ReadonlyMap<string, number>;
+  mode: ViewMode;
+  markerStroke?: string;
+};
 
 function normalizeGraphLabel(label: string) {
   return String(label ?? '').trim().toUpperCase();
@@ -4964,16 +5923,25 @@ function orderedUniqueGraphLabels(labels: string[]) {
   });
 }
 
-function graphPaletteColorAt(index: number) {
-  if (index < GRAPH_PALETTE.length) return GRAPH_PALETTE[index];
+function graphPaletteColorAt(index: number, mode: ViewMode = 'standard') {
+  const dark = isDarkViewMode(mode);
+  const palette = mode === 'color_vision'
+    ? COLOR_VISION_GRAPH_PALETTE
+    : dark ? SOFT_MIDNIGHT_GRAPH_PALETTE : GRAPH_PALETTE;
+  if (index < palette.length) return palette[index];
   const hue = Math.round((17 + index * 137.508) % 360);
-  const saturation = 66 + (index % 3) * 8;
-  const lightness = 36 + (Math.floor(index / 3) % 3) * 10;
+  const saturation = dark ? 88 : 66 + (index % 3) * 8;
+  const lightness = dark ? 64 : 36 + (Math.floor(index / 3) % 3) * 10;
   return `hsl(${hue} ${saturation}% ${lightness}%)`;
 }
 
-function buildGraphColorMap(labels: string[]): GraphColorMap {
-  return new Map(orderedUniqueGraphLabels(labels).map((label, index) => [normalizeGraphLabel(label), graphPaletteColorAt(index)]));
+function buildGraphColorMap(labels: string[], mode: ViewMode = 'standard'): GraphColorMap {
+  const ordered = orderedUniqueGraphLabels(labels);
+  return {
+    colors: new Map(ordered.map((label, index) => [normalizeGraphLabel(label), graphPaletteColorAt(index, mode)])),
+    indices: new Map(ordered.map((label, index) => [normalizeGraphLabel(label), index])),
+    mode
+  };
 }
 
 function stableGraphLabelHash(label: string) {
@@ -4985,9 +5953,52 @@ function stableGraphLabelHash(label: string) {
 
 function graphColorFor(label: string, _module?: ModuleId, colorMap?: GraphColorMap) {
   const cleaned = normalizeGraphLabel(label);
-  const mapped = colorMap?.get(cleaned);
+  const mapped = colorMap?.colors.get(cleaned);
   if (mapped) return mapped;
-  return GRAPH_PALETTE[stableGraphLabelHash(cleaned) % GRAPH_PALETTE.length];
+  const mode = colorMap?.mode ?? 'standard';
+  const palette = mode === 'color_vision' ? COLOR_VISION_GRAPH_PALETTE : isDarkViewMode(mode) ? SOFT_MIDNIGHT_GRAPH_PALETTE : GRAPH_PALETTE;
+  return palette[stableGraphLabelHash(cleaned) % palette.length];
+}
+
+function graphMarkerIndex(label: string, colorMap?: GraphColorMap) {
+  const cleaned = normalizeGraphLabel(label);
+  return colorMap?.indices.get(cleaned) ?? stableGraphLabelHash(cleaned);
+}
+
+function graphDashForLabel(label: string, colorMap: GraphColorMap) {
+  if (colorMap.mode !== 'color_vision') return undefined;
+  return [undefined, '7 3', '2 3', '10 3 2 3', '1 2'][graphMarkerIndex(label, colorMap) % 5];
+}
+
+function GraphPointMarker({ label, colorMap, x, y, size, className, opacity = 0.9, strokeWidth = 0.5 }: { label: string; colorMap: GraphColorMap; x: number; y: number; size: number; className?: string; opacity?: number; strokeWidth?: number }) {
+  const color = graphColorFor(label, undefined, colorMap);
+  if (colorMap.mode !== 'color_vision') return <circle className={className} cx={x} cy={y} r={size} fill={color} fillOpacity={opacity} stroke={color} strokeWidth={strokeWidth} />;
+  const shape = graphMarkerIndex(label, colorMap) % 6;
+  const stroke = colorMap.markerStroke ?? '#111827';
+  if (shape === 1) return <rect className={className} x={x - size} y={y - size} width={size * 2} height={size * 2} fill={color} fillOpacity={opacity} stroke={stroke} strokeWidth={strokeWidth} />;
+  if (shape === 2) return <path className={className} d={`M ${x} ${y - size * 1.2} L ${x + size * 1.1} ${y + size} L ${x - size * 1.1} ${y + size} Z`} fill={color} fillOpacity={opacity} stroke={stroke} strokeWidth={strokeWidth} />;
+  if (shape === 3) return <path className={className} d={`M ${x} ${y - size * 1.25} L ${x + size * 1.25} ${y} L ${x} ${y + size * 1.25} L ${x - size * 1.25} ${y} Z`} fill={color} fillOpacity={opacity} stroke={stroke} strokeWidth={strokeWidth} />;
+  if (shape === 4) return <path className={className} d={`M ${x - size} ${y - size} L ${x + size} ${y + size} M ${x + size} ${y - size} L ${x - size} ${y + size}`} fill="none" stroke={color} strokeWidth={Math.max(1.2, strokeWidth * 2)} strokeLinecap="round" />;
+  if (shape === 5) return <path className={className} d={`M ${x - size} ${y} L ${x + size} ${y} M ${x} ${y - size} L ${x} ${y + size}`} fill="none" stroke={color} strokeWidth={Math.max(1.2, strokeWidth * 2)} strokeLinecap="round" />;
+  return <circle className={className} cx={x} cy={y} r={size} fill={color} fillOpacity={opacity} stroke={stroke} strokeWidth={strokeWidth} />;
+}
+
+function CanonicalSexLegend({ sexes, colorMap, viewMode }: { sexes: CanonicalReferenceSex[]; colorMap: GraphColorMap; viewMode: ViewMode }) {
+  const labels = CANONICAL_REFERENCE_SEX_ORDER.filter((sex) => sexes.includes(sex));
+  const ink = isDarkViewMode(viewMode) ? '#E5EDF6' : '#273B4C';
+  return (
+    <g className="canonical-sex-legend" role="group" aria-label="Reference points by sex">
+      <rect className="canonical-sex-legend-surface" x="44" y="7" width="532" height="50" rx="4" fill={isDarkViewMode(viewMode) ? '#172638' : '#FFFFFF'} />
+      <text x="52" y="24" style={{ fill: ink, fontSize: 11, fontWeight: 600 }}>Reference points by sex</text>
+      {labels.map((sex, index) => (
+        <g key={sex} transform={`translate(${220 + index * 112}, 20)`}>
+          <GraphPointMarker label={sex} colorMap={colorMap} x={0} y={0} size={3.5} opacity={0.9} strokeWidth={0.5} />
+          <text x="9" y="4" style={{ fill: ink, fontSize: 11, fontWeight: 600 }}>{sex}</text>
+        </g>
+      ))}
+      <text x="52" y="46" style={{ fill: ink, fontSize: 10, fontWeight: 400 }}><tspan>Population summaries unchanged.</tspan><tspan dx="4">Axes and results unchanged.</tspan></text>
+    </g>
+  );
 }
 
 function canonicalAxisNumber(axisKey: string) {
@@ -4999,6 +6010,20 @@ function canonicalAxisDisplayLabel(axisKey: string, proportions: any[] = []) {
   const axis = canonicalAxisNumber(axisKey);
   const proportion = Number(proportions[axis - 1]);
   return Number.isFinite(proportion) ? `CV${axis} (${(proportion * 100).toFixed(2)}%)` : `CV${axis}`;
+}
+
+function canonicalOrientationMultiplier(groupCount: number, matchFd3AxisDirection: boolean): 1 | -1 {
+  return groupCount >= 3 && matchFd3AxisDirection ? -1 : 1;
+}
+
+function canonicalDisplayRows(rows: Array<Record<string, unknown>>, multiplier: 1 | -1, structureCoefficients = false) {
+  const axisColumn = structureCoefficients ? /^Can\s+\d+$/i : /^LD\d+$/i;
+  return rows.map((row) => Object.fromEntries(Object.entries(row).map(([column, value]) => {
+    if (!axisColumn.test(column)) return [column, value];
+    const label = structureCoefficients ? column : canonicalAxisDisplayLabel(column);
+    const score = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '') ? Number(value) : NaN;
+    return [label, Number.isFinite(score) && score !== 0 ? score * multiplier : value];
+  })));
 }
 
 function niceTickValues(minimum: number, maximum: number, targetCount = 6) {
@@ -5040,30 +6065,104 @@ function svgLabelColumnLeft(labels: string[], minimum = 104, maximum = 230) {
   return Math.min(maximum, Math.max(minimum, widestLabel + 24));
 }
 
+type TernaryGroups = [string, string, string];
+
+function fittedTernaryGroups(result: AnalyzeResponse | null): TernaryGroups | null {
+  const knownCounts = result?.result.n_by_group?.analysis_after_outlier;
+  const countedGroups = knownCounts && typeof knownCounts === 'object' && !Array.isArray(knownCounts)
+    ? Object.entries(knownCounts).filter(([, count]) => Number(count) > 0).map(([group]) => group)
+    : [];
+  const rawGroups = result?.result.groups;
+  const declaredGroups = Array.isArray(rawGroups) ? Array.from(new Set<string>(rawGroups.map(String).filter(Boolean))) : [];
+  const fittedGroups = countedGroups.length ? countedGroups : declaredGroups.length ? declaredGroups : analysisGroupNames(result);
+  return fittedGroups.length === 3 ? [fittedGroups[0], fittedGroups[1], fittedGroups[2]] : null;
+}
+
 function ternaryVerticesForLabels(labels: string[]) {
   const widestLabel = Math.max(0, ...labels.map((label) => estimateSvgLabelWidth(label, 14, true)));
   const sideMargin = Math.min(148, Math.max(104, Math.ceil(widestLabel / 2) + 14));
   return [{ x: sideMargin, y: 468 }, { x: 700 - sideMargin, y: 468 }, { x: 350, y: 64 }];
 }
 
-function TwoGroupHistogramPlot({ referencePoints, casePoint, binWidth, module, colorMap, caseId }: { referencePoints: Array<Record<string, any>>; casePoint: Record<string, any> | null; binWidth: number; module: ModuleId; colorMap: GraphColorMap; caseId?: string }) {
+function ternaryPosteriorPoint(row: Record<string, any>, groups: TernaryGroups, vertices: Array<{ x: number; y: number }>) {
+  const probs = groups.map((group) => row[group]);
+  if (probs.some((prob) => typeof prob !== 'number' || !Number.isFinite(prob) || prob < 0)) return null;
+  const total = probs.reduce((sum, prob) => sum + prob, 0);
+  // The engine rounds posteriors to six decimal places. Correct rounding only.
+  if (Math.abs(total - 1) > 0.00001) return null;
+  return {
+    x: probs.reduce((sum, prob, index) => sum + prob * vertices[index].x, 0) / total,
+    y: probs.reduce((sum, prob, index) => sum + prob * vertices[index].y, 0) / total
+  };
+}
+
+const IMPORTED_PLOT_POINT_LIMIT = 1600;
+
+function sampleReferencePoints<T>(points: T[], groupOf: (point: T) => string): T[] {
+  if (points.length <= IMPORTED_PLOT_POINT_LIMIT) return points;
+  const byGroup = new Map<string, T[]>();
+  for (const point of points) {
+    const group = groupOf(point);
+    const members = byGroup.get(group);
+    if (members) members.push(point);
+    else byGroup.set(group, [point]);
+  }
+  const evenlySpaced = (values: T[], count: number) => Array.from({ length: count }, (_, index) => (
+    values[Math.floor((index + 0.5) * values.length / count)]
+  ));
+  if (byGroup.size >= IMPORTED_PLOT_POINT_LIMIT) {
+    return evenlySpaced(Array.from(byGroup.values(), (members) => members[0]), IMPORTED_PLOT_POINT_LIMIT);
+  }
+
+  // Reserve one point per group, then allocate the remaining space by group size.
+  const extraSlots = IMPORTED_PLOT_POINT_LIMIT - byGroup.size;
+  const extraPoints = points.length - byGroup.size;
+  let seenExtras = 0;
+  let allocated = 0;
+  const sample: T[] = [];
+  for (const members of byGroup.values()) {
+    seenExtras += members.length - 1;
+    const nextAllocated = Math.floor(seenExtras * extraSlots / extraPoints);
+    sample.push(...evenlySpaced(members, 1 + nextAllocated - allocated));
+    allocated = nextAllocated;
+  }
+  return sample;
+}
+
+function scoreBounds(values: number[]): [number, number] {
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  for (const value of values) {
+    minimum = Math.min(minimum, value);
+    maximum = Math.max(maximum, value);
+  }
+  return [minimum, maximum];
+}
+
+function sampledPlotMessage(shown: number, count: number): string {
+  return shown < count ? `Showing ${shown.toLocaleString()} of ${count.toLocaleString()} reference points` : '';
+}
+
+function TwoGroupHistogramPlot({ referencePoints, casePoint, binWidth, module, colorMap, caseId, viewMode, labels }: { referencePoints: Array<Record<string, any>>; casePoint: Record<string, any> | null; binWidth: number; module: ModuleId; colorMap: GraphColorMap; caseId?: string; viewMode: ViewMode; labels?: ImportedDisplayLabels }) {
   const points = referencePoints
     .map((point, index) => ({ id: String(point.RecID ?? point.ID ?? index), group: String(point.Pop ?? point.group ?? '?'), score: Number(point.LD1) }))
     .filter((point) => Number.isFinite(point.score));
   const groups = Array.from(new Set(points.map((point) => point.group))).slice(0, 2);
   const caseScore = Number(casePoint?.LD1);
   const hasCaseScore = Number.isFinite(caseScore);
-  const width = Number.isFinite(binWidth) && binWidth > 0 ? binWidth : 0.5;
-  if (groups.length !== 2 || !points.length) {
+  const requestedWidth = Number.isFinite(binWidth) && binWidth > 0 ? binWidth : 0.5;
+  if (!points.length || (!labels && groups.length !== 2)) {
     return <div className="empty-state compact-empty"><h3>No two-group histogram data</h3><p>Two groups and DF scores are required for the two-group histogram.</p></div>;
   }
   const scores = [...points.map((point) => point.score), ...(hasCaseScore ? [caseScore] : [])];
-  const minScore = Math.min(...scores);
-  const maxScore = Math.max(...scores);
+  const [minScore, maxScore] = scoreBounds(scores);
+  const scoreRange = maxScore - minScore;
+  const scoreScale = Math.max(1, Math.abs(minScore), Math.abs(maxScore));
+  const width = Math.max(Math.min(requestedWidth, Number.MAX_VALUE / 16), scoreRange / 200, scoreScale * Number.EPSILON * 4);
   const start = Math.floor(minScore / width) * width - width;
   const end = Math.ceil(maxScore / width) * width + width;
-  const bins: number[] = [];
-  for (let edge = start; edge <= end + width * 0.5; edge += width) bins.push(Number(edge.toFixed(6)));
+  if (!Number.isFinite(end - start)) return <EmptyPanel title="Histogram unavailable" message="The range of discriminant scores is too large to plot." />;
+  const bins = Array.from({ length: Math.min(205, Math.round((end - start) / width) + 1) }, (_, index) => start + index * width);
   const groupTotals = new Map(groups.map((group) => [group, points.filter((point) => point.group === group).length]));
   const bars: Array<{ group: string; binStart: number; binEnd: number; proportion: number; count: number; binIndex: number; groupIndex: number }> = [];
   bins.slice(0, -1).forEach((binStart, binIndex) => {
@@ -5085,6 +6184,14 @@ function TwoGroupHistogramPlot({ referencePoints, casePoint, binWidth, module, c
   const tickValues = niceTickValues(start, end, 6);
   return (
     <svg id="canonical-plot-svg" className="two-group-histogram-plot" viewBox="0 0 700 420" role="img" aria-label="Two-group discriminant function histogram">
+      {viewMode === 'color_vision' && groups.length === 2 && (
+        <defs>
+          <pattern id="fd4-cvd-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="7" height="7" fill={graphColorFor(groups[1], module, colorMap)} />
+            <line x1="0" y1="0" x2="0" y2="7" stroke="#111827" strokeWidth="2" />
+          </pattern>
+        </defs>
+      )}
       <text className="plot-title" x="350" y="28" textAnchor="middle">Two-group discriminant function results{caseId ? ` for ${caseId}` : ''}</text>
       <line x1={chart.left} x2={chart.left + chart.width} y1={chart.top + chart.height} y2={chart.top + chart.height} stroke="#222" strokeWidth="1.2" />
       <line x1={chart.left} x2={chart.left} y1={chart.top} y2={chart.top + chart.height} stroke="#222" strokeWidth="1.2" />
@@ -5106,7 +6213,7 @@ function TwoGroupHistogramPlot({ referencePoints, casePoint, binWidth, module, c
       {bars.filter((bar) => bar.count > 0).map((bar) => {
         const x = scaleX(bar.binStart) + barGap + bar.groupIndex * (barWidth + barGap);
         const y = scaleY(bar.proportion);
-        return <rect key={`${bar.group}-${bar.binStart}`} x={x} y={y} width={barWidth} height={chart.top + chart.height - y} fill={graphColorFor(bar.group, module, colorMap)} fillOpacity="0.95" />;
+        return <rect key={`${bar.group}-${bar.binStart}`} x={x} y={y} width={barWidth} height={chart.top + chart.height - y} fill={viewMode === 'color_vision' && bar.groupIndex === 1 ? 'url(#fd4-cvd-hatch)' : graphColorFor(bar.group, module, colorMap)} fillOpacity="0.95" stroke={viewMode === 'color_vision' ? '#111827' : 'none'} strokeWidth={viewMode === 'color_vision' ? 0.6 : 0} />;
       })}
       {caseX !== null && (<>
         <line x1={caseX} x2={caseX} y1={chart.top} y2={chart.top + chart.height} stroke="#111" strokeWidth="2" strokeDasharray="5 5" />
@@ -5117,10 +6224,59 @@ function TwoGroupHistogramPlot({ referencePoints, casePoint, binWidth, module, c
       <text x={350} y="400" textAnchor="middle" className="axis-label">{hasCaseScore ? `DF Score = ${caseScore.toFixed(2)}; ` : ''}sectioning point = 0</text>
       {groups.map((group, index) => (
         <g key={group} transform={`translate(${index === 0 ? 62 : 360}, 44)`}>
-          <rect width="10" height="10" fill={graphColorFor(group, module, colorMap)} />
-          <text x="18" y="10" className="legend-label">{group} ({groupTotals.get(group) ?? 0})</text>
+          <rect width="10" height="10" fill={viewMode === 'color_vision' && index === 1 ? 'url(#fd4-cvd-hatch)' : graphColorFor(group, module, colorMap)} stroke={viewMode === 'color_vision' ? '#111827' : 'none'} />
+          <text x="18" y="10" className="legend-label" data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, group)} ({groupTotals.get(group) ?? 0})</text>
         </g>
       ))}
+    </svg>
+  );
+}
+
+function SingleAxisScorePlot({ referencePoints, casePoint, groups, labels, colorMap, orientationMultiplier = 1 }: {
+  referencePoints: Array<Record<string, any>>;
+  casePoint: Record<string, any> | null;
+  groups: string[];
+  labels?: ImportedDisplayLabels;
+  colorMap: GraphColorMap;
+  orientationMultiplier?: 1 | -1;
+}) {
+  const records = referencePoints.map((row, index) => ({
+    id: String(row.RecID ?? index), group: String(row.Pop ?? row.group ?? ''), score: Number(row.LD1) * orientationMultiplier
+  })).filter((point) => Number.isFinite(point.score));
+  if (!records.length) return <EmptyPanel title="No graph points visible" message="Select at least one group in Graph controls." />;
+  const shownRecords = labels ? sampleReferencePoints(records, (point) => point.group) : records;
+  const sampleMessage = sampledPlotMessage(shownRecords.length, records.length);
+  const caseScore = Number(casePoint?.LD1) * orientationMultiplier;
+  const scores = [...records.map((point) => point.score), ...(Number.isFinite(caseScore) ? [caseScore] : [])];
+  const [minimum, maximum] = scoreBounds(scores);
+  const padding = Math.max((maximum - minimum) * 0.06, Math.max(Math.abs(minimum), Math.abs(maximum), 1) * 1e-9);
+  const low = minimum - padding;
+  const high = maximum + padding;
+  const shownLabel = (code: string) => labelForDatasetCode(labels, code);
+  const left = svgLabelColumnLeft(groups.map(shownLabel));
+  const right = 660;
+  const groupY = new Map(groups.map((group, index) => [group, 38 + index * 31]));
+  const axisY = 56 + (groups.length - 1) * 31;
+  const xFor = (score: number) => left + (score - low) / (high - low) * (right - left);
+  return (
+    <svg id="canonical-plot-svg" className="canonical-plot" viewBox={`0 0 700 ${axisY + (sampleMessage ? 66 : 52)}`} role="img" aria-label="CV1 score distribution by group">
+      {groups.map((group) => (
+        <g key={group}>
+          <line className="plot-grid-line" x1={left} x2={right} y1={groupY.get(group)} y2={groupY.get(group)} />
+          <text x={left - 12} y={(groupY.get(group) ?? 38) + 4} textAnchor="end" className="plot-tick-label" data-i18n-skip="true">{shownLabel(group)}</text>
+        </g>
+      ))}
+      {shownRecords.map((point, index) => (
+        <g key={`${point.id}-${index}`}>
+          <title>{point.id} ({shownLabel(point.group)})</title>
+          <GraphPointMarker label={point.group} colorMap={colorMap} x={xFor(point.score)} y={groupY.get(point.group) ?? 38} size={3.2} />
+        </g>
+      ))}
+      {Number.isFinite(caseScore) && <g><title>Unknown</title><line x1={xFor(caseScore)} x2={xFor(caseScore)} y1="17" y2={axisY} stroke="currentColor" strokeDasharray="4 4" /><text x={xFor(caseScore)} y="14" textAnchor="middle" className="plot-tick-label">Unknown</text></g>}
+      <line className="plot-axis" x1={left} x2={right} y1={axisY} y2={axisY} />
+      {niceTickValues(low, high).map((tick) => <text key={tick} x={xFor(tick)} y={axisY + 18} textAnchor="middle" className="plot-tick-label">{formatGraphTick(tick)}</text>)}
+      <text x={(left + right) / 2} y={axisY + 40} textAnchor="middle" className="axis-label">CV1</text>
+      {sampleMessage && <text x={left} y={axisY + 58} className="plot-tick-label">{sampleMessage}</text>}
     </svg>
   );
 }
@@ -5140,7 +6296,10 @@ function CanonicalPlot({
   module,
   colorMap,
   eigenvalueProportions,
-  orientationMultiplier
+  orientationMultiplier,
+  viewMode,
+  referenceSexDisplay = null,
+  labels
 }: {
   centroids: Array<Record<string, any>>;
   referencePoints: Array<Record<string, any>>;
@@ -5157,39 +6316,44 @@ function CanonicalPlot({
   colorMap: GraphColorMap;
   eigenvalueProportions: any[];
   orientationMultiplier: number;
+  viewMode: ViewMode;
+  referenceSexDisplay?: CanonicalSexDisplay | null;
+  labels?: ImportedDisplayLabels;
 }) {
   const centroidPoints = centroids.map((point) => ({
     label: String(point.Pop ?? point.group ?? '?'),
     x: Number(point[xAxis] ?? 0) * orientationMultiplier,
     y: Number(point[yAxis] ?? 0) * orientationMultiplier
   })).filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
-  const referencePlotPoints = referencePoints.map((point, index) => ({
+  const showReferenceLayers = showReferencePoints || showEllipses;
+  const referencePlotPoints = (showReferenceLayers ? referencePoints : []).map((point, index) => ({
     id: String(point.RecID ?? point.ID ?? point.id ?? index),
+    index,
     label: String(point.Pop ?? point.group ?? '?'),
+    sex: referenceSexDisplay?.sexByReference.get(point) ?? 'Unspecified',
     x: Number(point[xAxis] ?? 0) * orientationMultiplier,
     y: Number(point[yAxis] ?? 0) * orientationMultiplier
   })).filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
-  const casePlotPoint = casePoint ? {
-    label: 'Case',
+  const caseScore = casePoint ? {
     x: Number(casePoint[xAxis] ?? 0) * orientationMultiplier,
     y: Number(casePoint[yAxis] ?? 0) * orientationMultiplier
   } : null;
-  const allPoints = [
+  const casePlotPoint = caseScore && Number.isFinite(caseScore.x) && Number.isFinite(caseScore.y) ? caseScore : null;
+  const rangePoints = [
     ...referencePlotPoints,
-    ...centroidPoints,
-    ...(casePlotPoint && Number.isFinite(casePlotPoint.x) && Number.isFinite(casePlotPoint.y) ? [casePlotPoint] : [])
+    ...(showReferenceLayers || showCentroids ? centroidPoints : []),
+    ...(casePlotPoint ? [casePlotPoint] : [])
   ];
-  if (!allPoints.length) {
+  if (!rangePoints.length) {
     return <div className="empty-state compact-empty"><h3>No graph points visible</h3><p>Select at least one group or graph layer in Graph controls.</p></div>;
   }
-  const xs = allPoints.map((point) => point.x);
-  const ys = allPoints.map((point) => point.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const padX = Math.max((maxX - minX) * 0.15, 0.5);
-  const padY = Math.max((maxY - minY) * 0.15, 0.5);
+  const xs = rangePoints.map((point) => point.x);
+  const ys = rangePoints.map((point) => point.y);
+  const [minX, maxX] = scoreBounds(xs);
+  const [minY, maxY] = scoreBounds(ys);
+  const axisPadding = (span: number) => Math.max(span * 0.15, showReferenceLayers || span === 0 ? 0.5 : 0.05);
+  const padX = axisPadding(maxX - minX);
+  const padY = axisPadding(maxY - minY);
   const lowX = minX - padX;
   const highX = maxX + padX;
   const lowY = minY - padY;
@@ -5200,8 +6364,10 @@ function CanonicalPlot({
   const yTicks = niceTickValues(lowY, highY, 6);
   const zeroXVisible = lowX < 0 && highX > 0;
   const zeroYVisible = lowY < 0 && highY > 0;
-  const ellipseSourcePoints = referencePlotPoints.filter((point) => visibleGroupLabels.includes(point.label));
+  const ellipseSourcePoints = showEllipses ? referencePlotPoints.filter((point) => visibleGroupLabels.includes(point.label)) : [];
   const ellipses = buildCanonicalEllipses(ellipseSourcePoints, scaleX, scaleY, module, colorMap);
+  const shownReferences = showReferencePoints && labels ? sampleReferencePoints(referencePlotPoints, (point) => point.label) : referencePlotPoints;
+  const sampleMessage = showReferencePoints ? sampledPlotMessage(shownReferences.length, referencePlotPoints.length) : '';
   return (
     <svg id="canonical-plot-svg" className="canonical-plot canonical-plot-enhanced" viewBox="0 0 620 385" role="img" aria-label="Canonical scatterplot">
       {showAxes && (
@@ -5242,23 +6408,18 @@ function CanonicalPlot({
           stroke={ellipse.color}
           strokeWidth="1.4"
           strokeOpacity="0.65"
+          strokeDasharray={graphDashForLabel(ellipse.label, colorMap)}
         />
       ))}
-      {showReferencePoints && referencePlotPoints.map((point) => {
+      {showReferencePoints && shownReferences.map((point) => {
         const color = graphColorFor(point.label, module, colorMap);
-        return (
-          <circle
-            key={`ref-${point.id}-${point.label}`}
-            className="reference-score-point"
-            cx={scaleX(point.x)}
-            cy={scaleY(point.y)}
-            r="1.9"
-            fill={color}
-            fillOpacity="0.55"
-            stroke={color}
-            strokeWidth="0.35"
-          />
-        );
+        return <g key={`ref-${point.id}-${point.label}-${point.index}`} data-reference-id={point.id} data-reference-group={labelForDatasetCode(labels, point.label)} data-reference-index={point.index} data-reference-sex={referenceSexDisplay ? point.sex : undefined}>
+          {referenceSexDisplay
+            ? <GraphPointMarker className="reference-score-point" label={point.sex} colorMap={referenceSexDisplay.colorMap} x={scaleX(point.x)} y={scaleY(point.y)} size={2.3} opacity={0.68} strokeWidth={0.45} />
+            : viewMode === 'color_vision'
+              ? <GraphPointMarker className="reference-score-point" label={point.label} colorMap={colorMap} x={scaleX(point.x)} y={scaleY(point.y)} size={2.3} opacity={0.68} strokeWidth={0.45} />
+              : <circle className="reference-score-point" cx={scaleX(point.x)} cy={scaleY(point.y)} r="1.9" fill={color} fillOpacity="0.55" stroke={color} strokeWidth="0.35" />}
+        </g>;
       })}
       {showCentroids && centroidPoints.map((point) => {
         const color = graphColorFor(point.label, module, colorMap);
@@ -5266,17 +6427,21 @@ function CanonicalPlot({
         const labelOnLeft = centroidX > 310;
         return (
           <g key={`centroid-${point.label}`} transform={`translate(${centroidX}, ${scaleY(point.y)})`}>
-            <rect className="centroid-marker" x="-5" y="-5" width="10" height="10" rx="2" fill={color} fillOpacity="0.78" stroke="#ffffff" strokeWidth="1.4" />
-            {showLabels && <text className="centroid-label" x={labelOnLeft ? -11 : 11} y="4" textAnchor={labelOnLeft ? 'end' : 'start'} fill="#22384b">{point.label}</text>}
+            {viewMode === 'color_vision'
+              ? <GraphPointMarker className="centroid-marker" label={point.label} colorMap={colorMap} x={0} y={0} size={5.5} opacity={0.9} strokeWidth={1.2} />
+              : <rect className="centroid-marker" x="-5" y="-5" width="10" height="10" rx="2" fill={color} fillOpacity="0.78" stroke="#ffffff" strokeWidth="1.4" />}
+            {showLabels && <text className="centroid-label" x={labelOnLeft ? -11 : 11} y="4" textAnchor={labelOnLeft ? 'end' : 'start'} fill="#22384b" data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, point.label)}</text>}
           </g>
         );
       })}
-      {casePlotPoint && Number.isFinite(casePlotPoint.x) && Number.isFinite(casePlotPoint.y) && (
+      {casePlotPoint && (
         <g transform={`translate(${scaleX(casePlotPoint.x)}, ${scaleY(casePlotPoint.y)})`}>
           <path className="case-canonical-point" d="M 0 -10 L 10 0 L 0 10 L -10 0 Z" fill="#111827" stroke="#facc15" strokeWidth="3" />
           <text className="case-canonical-label" x="13" y="5" fill="#22384b">Case</text>
         </g>
       )}
+      {sampleMessage && <text x="52" y="374" className="plot-tick-label">{sampleMessage}</text>}
+      {showReferencePoints && referenceSexDisplay && <CanonicalSexLegend sexes={referencePlotPoints.map((point) => point.sex)} colorMap={referenceSexDisplay.colorMap} viewMode={viewMode} />}
     </svg>
   );
 }
@@ -5291,7 +6456,9 @@ function buildCanonicalEllipses(
   const byGroup = new Map<string, Array<{ x: number; y: number }>>();
   for (const point of points) {
     if (!byGroup.has(point.label)) byGroup.set(point.label, []);
-    byGroup.get(point.label)?.push({ x: point.x, y: point.y });
+    // Use SVG coordinates so unequal axis scales and the reversed vertical
+    // axis affect both the ellipse radii and their angle.
+    byGroup.get(point.label)?.push({ x: scaleX(point.x), y: scaleY(point.y) });
   }
   const result: Array<{ label: string; cx: number; cy: number; rx: number; ry: number; angle: number; color: string }> = [];
   byGroup.forEach((groupPoints, label) => {
@@ -5313,27 +6480,20 @@ function buildCanonicalEllipses(
     syy /= Math.max(n - 1, 1);
     sxy /= Math.max(n - 1, 1);
     const trace = sxx + syy;
-    const determinantTerm = Math.sqrt(Math.max(((sxx - syy) / 2) ** 2 + sxy ** 2, 0));
+    const determinantTerm = Math.hypot((sxx - syy) / 2, sxy);
     const lambda1 = Math.max(trace / 2 + determinantTerm, 0);
     const lambda2 = Math.max(trace / 2 - determinantTerm, 0);
     if (!Number.isFinite(lambda1) || !Number.isFinite(lambda2) || lambda1 <= 0) return;
-    const angleRadians = 0.5 * Math.atan2(2 * sxy, sxx - syy);
-    const majorX = meanX + Math.cos(angleRadians) * Math.sqrt(lambda1) * 2;
-    const majorY = meanY + Math.sin(angleRadians) * Math.sqrt(lambda1) * 2;
-    const minorX = meanX + Math.cos(angleRadians + Math.PI / 2) * Math.sqrt(lambda2) * 2;
-    const minorY = meanY + Math.sin(angleRadians + Math.PI / 2) * Math.sqrt(lambda2) * 2;
-    const cx = scaleX(meanX);
-    const cy = scaleY(meanY);
-    const rx = Math.hypot(scaleX(majorX) - cx, scaleY(majorY) - cy);
-    const ry = Math.hypot(scaleX(minorX) - cx, scaleY(minorY) - cy);
+    const rx = 2 * Math.sqrt(lambda1);
+    const ry = 2 * Math.sqrt(lambda2);
     if (!Number.isFinite(rx) || !Number.isFinite(ry) || rx < 2 || ry < 2) return;
     result.push({
       label,
-      cx,
-      cy,
+      cx: meanX,
+      cy: meanY,
       rx,
       ry,
-      angle: -angleRadians * 180 / Math.PI,
+      angle: 0.5 * Math.atan2(2 * sxy, sxx - syy) * 180 / Math.PI,
       color: graphColorFor(label, module, colorMap)
     });
   });
@@ -5390,12 +6550,12 @@ function buildCentroidSquaredDistanceMatrix(centroids: Array<Record<string, any>
   return { labels, distances };
 }
 
-function DendrogramPlot({ matrixRows, centroids, module, colorMap }: { matrixRows: Array<Record<string, any>>; centroids?: Array<Record<string, any>>; module: ModuleId; colorMap: GraphColorMap }) {
+function DendrogramPlot({ matrixRows, centroids, module, colorMap, labels }: { matrixRows: Array<Record<string, any>>; centroids?: Array<Record<string, any>>; module: ModuleId; colorMap: GraphColorMap; labels?: ImportedDisplayLabels }) {
   const matrix = centroids && centroids.length >= 3 ? buildCentroidSquaredDistanceMatrix(centroids) : normalizePairwiseMatrix(matrixRows);
   if (matrix.labels.length < 3) return <div className="empty-state compact-empty"><h3>No dendrogram data</h3><p>At least three groups are required.</p></div>;
   const tree = buildAverageLinkageTree(matrix.labels, matrix.distances);
   const leaves = collectClusterLeaves(tree);
-  const chartLeft = svgLabelColumnLeft(leaves);
+  const chartLeft = svgLabelColumnLeft(leaves.map((code) => labelForDatasetCode(labels, code)));
   const chart = { left: chartLeft, right: 650, top: 44, bottom: 315, width: 650 - chartLeft, height: 271 };
   const labelX = chart.left - 12;
   const yStep = leaves.length > 1 ? chart.height / (leaves.length - 1) : chart.height;
@@ -5419,7 +6579,7 @@ function DendrogramPlot({ matrixRows, centroids, module, colorMap }: { matrixRow
     <svg id="dendrogram-plot-svg" className="fd4-dendrogram-plot" viewBox="0 0 700 405" role="img" aria-label="Dendrogram of group relationships">
       <text x="350" y="24" textAnchor="middle" className="plot-title">Dendrogram of Group Relationships</text>
       <g className="dendrogram-lines" stroke="#111" strokeWidth="1.55" strokeLinecap="square" shapeRendering="crispEdges" dangerouslySetInnerHTML={{ __html: paths.join('') }} />
-      {leaves.map((label) => <text key={label} x={labelX} y={(leafY.get(label) ?? 0) + 5} textAnchor="end" className="dendrogram-label" fill={graphColorFor(label, module, colorMap)}>{label}</text>)}
+      {leaves.map((label) => <text key={label} x={labelX} y={(leafY.get(label) ?? 0) + 5} textAnchor="end" className="dendrogram-label" fill={graphColorFor(label, module, colorMap)} data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, label)}</text>)}
       <line x1={chart.left} x2={chart.right} y1="340" y2="340" className="dendrogram-axis" />
       {ticks.map((tick) => <g key={`tick-${tick}`}><line x1={xFor(tick)} x2={xFor(tick)} y1="336" y2="344" className="dendrogram-axis"/><text x={xFor(tick)} y="362" textAnchor="middle" className="tick-label">{tick.toFixed(tick < 10 ? 1 : 0)}</text></g>)}
       <text x={(chart.left + chart.right) / 2} y="390" textAnchor="middle" className="axis-label">Mahalanobis Distance</text>
@@ -5466,42 +6626,34 @@ function buildAverageLinkageTree(labels: string[], distances: Map<string, Map<st
   return clusters[0];
 }
 
-function TernaryPlot({ posteriorRows, casePosterior, groups, module, colorMap }: { posteriorRows: Array<Record<string, any>>; casePosterior: Record<string, any> | null; groups: string[]; module: ModuleId; colorMap: GraphColorMap }) {
-  if (groups.length !== 3) return <div className="empty-state compact-empty"><h3>Ternary plot unavailable</h3><p>Select exactly three visible groups.</p></div>;
-  const vertices = ternaryVerticesForLabels(groups);
-  const normalize = (row: Record<string, any>) => {
-    const probs = groups.map((group) => Math.max(0, Number(row[group] ?? 0)));
-    const sum = probs.reduce((acc, value) => acc + value, 0);
-    if (!Number.isFinite(sum) || sum <= 0) return null;
-    return probs.map((value) => value / sum);
-  };
-  const pointFor = (weights: number[]) => ({
-    x: weights[0] * vertices[0].x + weights[1] * vertices[1].x + weights[2] * vertices[2].x,
-    y: weights[0] * vertices[0].y + weights[1] * vertices[1].y + weights[2] * vertices[2].y
-  });
+function TernaryPlot({ posteriorRows, casePosterior, groups, module, colorMap, viewMode, labels }: { posteriorRows: Array<Record<string, any>>; casePosterior: Record<string, any> | null; groups: TernaryGroups; module: ModuleId; colorMap: GraphColorMap; viewMode: ViewMode; labels?: ImportedDisplayLabels }) {
+  const vertices = ternaryVerticesForLabels(groups.map((code) => labelForDatasetCode(labels, code)));
   const points = posteriorRows
     .filter((row) => groups.includes(String(row.Pop ?? row.group ?? '')))
     .map((row, index) => {
-      const weights = normalize(row);
-      if (!weights) return null;
-      const p = pointFor(weights);
-      return { id: String(row.RecID ?? index), group: String(row.Pop ?? row.group ?? '?'), x: p.x, y: p.y };
+      const point = ternaryPosteriorPoint(row, groups, vertices);
+      if (!point) return null;
+      return { id: String(row.RecID ?? index), group: String(row.Pop ?? row.group ?? '?'), ...point };
     })
     .filter(Boolean) as Array<{ id: string; group: string; x: number; y: number }>;
-  const caseWeights = casePosterior ? normalize(casePosterior) : null;
-  const casePoint = caseWeights ? pointFor(caseWeights) : null;
+  const casePoint = casePosterior ? ternaryPosteriorPoint(casePosterior, groups, vertices) : null;
+  const shownPoints = labels ? sampleReferencePoints(points, (point) => point.group) : points;
+  const sampleMessage = sampledPlotMessage(shownPoints.length, points.length);
   return (
     <svg id="ternary-plot-svg" className="fd4-ternary-plot" viewBox="0 0 700 530" role="img" aria-label="Ternary posterior probability plot">
       <polygon points={vertices.map((v) => `${v.x},${v.y}`).join(' ')} fill="#ffffff" stroke="#111" strokeWidth="1.6" />
-      {points.map((point) => <circle key={`${point.id}-${point.group}`} cx={point.x} cy={point.y} r="3.2" fill={graphColorFor(point.group, module, colorMap)} fillOpacity="0.9" />)}
+      {shownPoints.map((point) => viewMode === 'color_vision'
+        ? <GraphPointMarker key={`${point.id}-${point.group}`} label={point.group} colorMap={colorMap} x={point.x} y={point.y} size={3.2} opacity={0.9} strokeWidth={0.65} />
+        : <circle key={`${point.id}-${point.group}`} cx={point.x} cy={point.y} r="3.2" fill={graphColorFor(point.group, module, colorMap)} fillOpacity="0.9" />)}
       {casePoint && <g transform={`translate(${casePoint.x}, ${casePoint.y})`}><path d="M 0 -10 L 10 0 L 0 10 L -10 0 Z" fill="#111827" stroke="#facc15" strokeWidth="2"/><text x="13" y="5" className="case-canonical-label">Case</text></g>}
-      {groups.map((group, index) => <text key={group} x={vertices[index].x} y={vertices[index].y + (index === 2 ? -14 : 30)} textAnchor="middle" className="ternary-vertex-label" fill={graphColorFor(group, module, colorMap)}>{group}</text>)}
+      {groups.map((group, index) => <text key={group} x={vertices[index].x} y={vertices[index].y + (index === 2 ? -14 : 30)} textAnchor="middle" className="ternary-vertex-label" fill={graphColorFor(group, module, colorMap)} data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, group)}</text>)}
       <text x="350" y="28" textAnchor="middle" className="plot-title">Ternary Plot</text>
+      {sampleMessage && <text x="350" y="520" textAnchor="middle" className="plot-tick-label">{sampleMessage}</text>}
     </svg>
   );
 }
 
-function Canonical3DPlot({ centroids, referencePoints, casePoint, module, colorMap, orientationMultiplier }: { centroids: Array<Record<string, any>>; referencePoints: Array<Record<string, any>>; casePoint: Record<string, any> | null; module: ModuleId; colorMap: GraphColorMap; orientationMultiplier: number }) {
+function Canonical3DPlot({ centroids, referencePoints, casePoint, module, colorMap, orientationMultiplier, viewMode, referenceSexDisplay = null, labels }: { centroids: Array<Record<string, any>>; referencePoints: Array<Record<string, any>>; casePoint: Record<string, any> | null; module: ModuleId; colorMap: GraphColorMap; orientationMultiplier: number; viewMode: ViewMode; referenceSexDisplay?: CanonicalSexDisplay | null; labels?: ImportedDisplayLabels }) {
   const DEFAULT_3D_VIEW = { angleX: 28, angleZ: -38, zoom: 0.74 };
   const [angleX, setAngleX] = useState(DEFAULT_3D_VIEW.angleX);
   const [angleZ, setAngleZ] = useState(DEFAULT_3D_VIEW.angleZ);
@@ -5511,7 +6663,9 @@ function Canonical3DPlot({ centroids, referencePoints, casePoint, module, colorM
   const rafRef = useRef<number | null>(null);
   const pendingViewRef = useRef<{ angleX: number; angleZ: number; zoom: number } | null>(null);
   const dragState = useRef<{ x: number; y: number; angleX: number; angleZ: number; zoom: number; mode: 'rotate' | 'zoom'; pointerId?: number } | null>(null);
-  const points = referencePoints.map((point, index) => ({ id: String(point.RecID ?? index), group: String(point.Pop ?? point.group ?? '?'), x: Number(point.LD1) * orientationMultiplier, y: Number(point.LD2) * orientationMultiplier, z: Number(point.LD3) * orientationMultiplier, kind: 'reference' })).filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z));
+  const shownReferences = useMemo(() => labels ? sampleReferencePoints(referencePoints, reportPointGroup) : referencePoints, [labels, referencePoints]);
+  const sampleMessage = sampledPlotMessage(shownReferences.length, referencePoints.length);
+  const points = shownReferences.map((point, index) => ({ id: String(point.RecID ?? index), index, group: String(point.Pop ?? point.group ?? '?'), sex: referenceSexDisplay?.sexByReference.get(point) ?? 'Unspecified', x: Number(point.LD1) * orientationMultiplier, y: Number(point.LD2) * orientationMultiplier, z: Number(point.LD3) * orientationMultiplier, kind: 'reference' })).filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z));
   const centroidPoints = centroids.map((point) => ({ id: String(point.Pop ?? point.group ?? '?'), group: String(point.Pop ?? point.group ?? '?'), x: Number(point.LD1) * orientationMultiplier, y: Number(point.LD2) * orientationMultiplier, z: Number(point.LD3) * orientationMultiplier, kind: 'centroid' })).filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z));
   const case3d = casePoint ? { id: 'case', group: 'Case', x: Number(casePoint.LD1) * orientationMultiplier, y: Number(casePoint.LD2) * orientationMultiplier, z: Number(casePoint.LD3) * orientationMultiplier, kind: 'case' } : null;
   const all = [...points, ...centroidPoints, ...(case3d && Number.isFinite(case3d.x) && Number.isFinite(case3d.y) && Number.isFinite(case3d.z) ? [case3d] : [])];
@@ -5567,7 +6721,8 @@ function Canonical3DPlot({ centroids, referencePoints, casePoint, module, colorM
   const projected = all.map((point) => ({ ...point, ...projectRaw(point.x, point.y, point.z) })).sort((a, b) => a.z - b.z);
   const xs = projected.map((point) => point.x);
   const ys = projected.map((point) => point.y);
-  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const [minX, maxX] = scoreBounds(xs);
+  const [minY, maxY] = scoreBounds(ys);
   const scaleX = (x: number) => 330 + ((x - (minX + maxX) / 2) / Math.max(maxX - minX, 0.001)) * 430 * zoom;
   const scaleY = (y: number) => 205 - ((y - (minY + maxY) / 2) / Math.max(maxY - minY, 0.001)) * 270 * zoom;
   const axisLength = 150 * Math.max(0.62, Math.min(1.25, zoom));
@@ -5627,17 +6782,27 @@ function Canonical3DPlot({ centroids, referencePoints, casePoint, module, colorM
         onContextMenu={(event) => event.preventDefault()}
       >
         <rect width="700" height="430" fill="#ffffff"/>
+        {sampleMessage && <text x="16" y="418" className="plot-tick-label">{sampleMessage}</text>}
         {axis.map((a) => <g key={a.label}><line x1="350" y1="215" x2={350 + a.x * axisLength} y2={215 - a.y * axisLength} stroke="#111" strokeWidth="1"/><text x={350 + a.x * (axisLength + 14)} y={215 - a.y * (axisLength + 14)} className="axis-label" fill="#000080">{a.label}</text></g>)}
         {projected.map((point) => {
           const color = point.kind === 'case' ? '#111827' : graphColorFor(point.group, module, colorMap);
           if (point.kind === 'centroid') {
             const centroidX = scaleX(point.x);
             const labelOnLeft = centroidX > 350;
-            return <g key={`cent3d-${point.group}`} transform={`translate(${centroidX}, ${scaleY(point.y)})`}><rect x="-5" y="-5" width="10" height="10" fill={color} stroke="#111"/><text x={labelOnLeft ? -10 : 10} y="4" textAnchor={labelOnLeft ? 'end' : 'start'} className="centroid-label">{point.group}</text></g>;
+            return <g key={`cent3d-${point.group}`} transform={`translate(${centroidX}, ${scaleY(point.y)})`}>{viewMode === 'color_vision' ? <GraphPointMarker label={point.group} colorMap={colorMap} x={0} y={0} size={5.5} opacity={0.95} strokeWidth={1.1} /> : <rect x="-5" y="-5" width="10" height="10" fill={color} stroke="#111"/>}<text x={labelOnLeft ? -10 : 10} y="4" textAnchor={labelOnLeft ? 'end' : 'start'} className="centroid-label" data-i18n-skip={labels ? 'true' : undefined}>{labelForDatasetCode(labels, point.group)}</text></g>;
           }
           if (point.kind === 'case') return <path key="case3d" d={`M ${scaleX(point.x)} ${scaleY(point.y)-9} L ${scaleX(point.x)+9} ${scaleY(point.y)} L ${scaleX(point.x)} ${scaleY(point.y)+9} L ${scaleX(point.x)-9} ${scaleY(point.y)} Z`} fill={color} stroke="#facc15" strokeWidth="2"/>;
-          return <circle key={`p3d-${point.id}-${point.group}`} cx={scaleX(point.x)} cy={scaleY(point.y)} r="2.7" fill={color} fillOpacity="0.9"/>;
+          const sex = 'sex' in point && point.sex === 'Female' ? 'Female' : 'sex' in point && point.sex === 'Male' ? 'Male' : 'Unspecified';
+          const referenceIndex = 'index' in point ? point.index : 0;
+          return <g key={`p3d-${point.id}-${point.group}-${referenceIndex}`} data-reference-id={point.id} data-reference-group={labelForDatasetCode(labels, point.group)} data-reference-index={referenceIndex} data-reference-sex={referenceSexDisplay ? sex : undefined}>
+            {referenceSexDisplay
+              ? <GraphPointMarker label={sex} colorMap={referenceSexDisplay.colorMap} x={scaleX(point.x)} y={scaleY(point.y)} size={2.9} opacity={0.9} strokeWidth={0.55} />
+              : viewMode === 'color_vision'
+                ? <GraphPointMarker label={point.group} colorMap={colorMap} x={scaleX(point.x)} y={scaleY(point.y)} size={2.9} opacity={0.9} strokeWidth={0.55} />
+                : <circle cx={scaleX(point.x)} cy={scaleY(point.y)} r="2.7" fill={color} fillOpacity="0.9"/>}
+          </g>;
         })}
+        {referenceSexDisplay && <CanonicalSexLegend sexes={points.map((point) => point.sex)} colorMap={referenceSexDisplay.colorMap} viewMode={viewMode} />}
       </svg>
     </div>
   );
@@ -5797,8 +6962,8 @@ function extractOutlierIds(rows: Array<Record<string, any>>) {
   return Array.from(new Set(ids));
 }
 
-function mergeExcludeIds(existingText: string, ids: string[]) {
-  const existing = parseExcludeIds(existingText);
+function mergeExcludeIds(existingText: string, ids: string[], parseIds = parseExcludeIds) {
+  const existing = parseIds(existingText);
   const merged: string[] = [];
   const seen = new Set<string>();
   for (const id of [...existing, ...ids]) {
@@ -5874,21 +7039,22 @@ function buildStatureAnalysisSignature(caseValues: Record<string, string>, inclu
   });
 }
 
-function resolveStandaloneStatureSelection(mode: StatureGroupMode, manualGroup: string, lastClassifiedGroup: string | null, classificationIsCurrent: boolean): StandaloneStatureSelection {
+function resolveStandaloneStatureSelection(reference: StatureReference, mode: StatureGroupMode, manualGroup: string, lastClassifiedGroup: string | null, classificationIsCurrent: boolean): StandaloneStatureSelection {
+  const availableGroups = STATURE_GROUP_OPTIONS[reference];
   if (mode === 'any') {
-    return { ready: true, group: 'Any', label: 'Any', note: 'Stature group: Any. No postcranial DFA is required.' };
+    return { ready: true, group: 'Any', label: 'Any', note: 'Stature group: Any. No postcranial classification analysis is required.' };
   }
   if (mode === 'manual') {
-    const group = STATURE_GROUP_OPTIONS.includes(manualGroup) ? manualGroup : 'Any';
-    return { ready: true, group, label: group, note: `Stature group: ${group}, selected independently of Postcranial DFA.` };
+    const group = availableGroups.includes(manualGroup) ? manualGroup : 'Any';
+    return { ready: true, group, label: group, note: `Stature group: ${group}, selected independently of postcranial classification.` };
   }
   if (!classificationIsCurrent || !lastClassifiedGroup) {
-    return { ready: false, group: null, label: 'Top classified group', note: 'Run Postcranial DFA with the current measurements and groups, or choose Any or a manual stature group.' };
+    return { ready: false, group: null, label: 'Top classified group', note: 'Run a Postcranial classification analysis with the current measurements and groups, or choose Any or a manual stature group.' };
   }
-  if (STATURE_GROUP_OPTIONS.includes(lastClassifiedGroup) && lastClassifiedGroup !== 'Any') {
-    return { ready: true, group: lastClassifiedGroup, label: lastClassifiedGroup, note: `Stature group: ${lastClassifiedGroup}, from the current Postcranial DFA.` };
+  if (availableGroups.includes(lastClassifiedGroup) && lastClassifiedGroup !== 'Any') {
+    return { ready: true, group: lastClassifiedGroup, label: lastClassifiedGroup, note: `Stature group: ${lastClassifiedGroup}, from the current Postcranial classification.` };
   }
-  return { ready: true, group: 'Any', label: 'Any', note: `The current Postcranial DFA group ${lastClassifiedGroup} has no group-specific FD3 stature option; Any will be used.` };
+  return { ready: true, group: 'Any', label: 'Any', note: `The selected stature reference does not include ${lastClassifiedGroup}, the current Postcranial classification group. Any will be used.` };
 }
 
 function postcranialClassifiedGroup(response: AnalyzeResponse) {
@@ -5907,6 +7073,7 @@ function formatNumber(value: any) {
 }
 
 function formatProbability(value: any) {
+  if (value == null || (typeof value === 'string' && !value.trim())) return '—';
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return '—';
   return numeric.toFixed(3);
@@ -5914,6 +7081,7 @@ function formatProbability(value: any) {
 
 function parseProbabilityValue(value: any) {
   const text = String(value ?? '').replace(/%/g, '').trim();
+  if (!text) return null;
   const match = text.match(/[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i);
   const numeric = match ? Number(match[0]) : Number(text);
   return Number.isFinite(numeric) ? numeric : null;
@@ -6058,11 +7226,22 @@ function extendedResultsAvailabilityRows(extended: Record<string, any>, relation
 function buildExtendedResultFiles(result: AnalyzeResponse | null, baseName: string) {
   if (!result?.result?.extended_results) return [];
   const extended = result.result.extended_results;
+  const labels = importedDatasetDisplayLabels(result.result);
+  const twoGroup = analysisGroupCount(result) === 2;
   const files: Array<{ name: string; content: string }> = [];
   const addCsv = (name: string, rows: any) => {
     if (!Array.isArray(rows) || rows.length === 0) return;
-    files.push({ name: `${baseName}_${name}.csv`, content: rowsToCsv(rows) });
+    files.push({ name: `${baseName}_${name}.csv`, content: rowsToCsv(rows, labels) });
   };
+  const importedSource = result.result.imported_dataset;
+  if (importedSource) addCsv('imported_dataset_summary', [{
+    dataset: importedDatasetName(result),
+    selected_rows: importedSource.record_count,
+    complete_rows: importedSource.complete_count,
+    reference_groups: analysisGroupNames(result).map((code) => labelForDatasetCode(labels, code)).join(', '),
+    variables_used: (result.result.variables_used ?? []).map((code: string) => labelForDatasetCode(labels, code)).join(', '),
+    ...Object.fromEntries(importedTransformationRows(result).map(({ item, value }) => [item, value]))
+  }]);
   const relationshipRows = result.result.relationship;
   if (result.result.classification_safeguard) addCsv('classification_safeguard', [result.result.classification_safeguard]);
   const customSummaryRows = customReferenceSummaryRows(result);
@@ -6080,7 +7259,9 @@ function buildExtendedResultFiles(result: AnalyzeResponse | null, baseName: stri
     threshold: extended.stepwise.threshold,
     weighting: extended.stepwise.weighting ?? 'unweighted',
     best_score: extended.stepwise.best_score,
-    selected_variables: Array.isArray(extended.stepwise.selected_variables) ? extended.stepwise.selected_variables.join(' ') : ''
+    selected_variables: Array.isArray(extended.stepwise.selected_variables)
+      ? extended.stepwise.selected_variables.map((code: string) => labelForDatasetCode(labels, code)).join(' ')
+      : ''
   }]);
   addCsv('stepwise_steps', extended.stepwise?.step_log);
   addCsv('group_means', extended.group_means);
@@ -6095,14 +7276,14 @@ function buildExtendedResultFiles(result: AnalyzeResponse | null, baseName: stri
   addCsv('total_sample_vcvm', extended.total_vcvm);
   if (extended.total_vcvm_summary) addCsv('total_sample_vcvm_summary', Array.isArray(extended.total_vcvm_summary) ? extended.total_vcvm_summary : [extended.total_vcvm_summary]);
   addCsv('pooled_correlation', extended.pooled_cor);
-  addCsv('group_canonical_scores', extended.group_mean_canonical_scores);
-  if (extended.case_canonical_score) addCsv('case_canonical_score', Array.isArray(extended.case_canonical_score) ? extended.case_canonical_score : [extended.case_canonical_score]);
-  addCsv('reference_canonical_scores', extended.reference_canonical_scores);
+  addCsv(twoGroup ? 'group_discriminant_function_scores' : 'group_canonical_variate_scores', extended.group_mean_canonical_scores);
+  if (extended.case_canonical_score) addCsv(twoGroup ? 'case_discriminant_function_score' : 'case_canonical_variate_scores', Array.isArray(extended.case_canonical_score) ? extended.case_canonical_score : [extended.case_canonical_score]);
+  addCsv(twoGroup ? 'reference_discriminant_function_scores' : 'reference_canonical_variate_scores', extended.reference_canonical_scores);
   addCsv('reference_posterior_probabilities', extended.reference_posterior_probabilities);
   if (extended.case_posterior_probabilities) addCsv('case_posterior_probabilities', Array.isArray(extended.case_posterior_probabilities) ? extended.case_posterior_probabilities : [extended.case_posterior_probabilities]);
-  addCsv('canonical_structure_coefficients', extended.canonical_structure_coefficients);
+  addCsv(twoGroup ? 'discriminant_structure_coefficients' : 'canonical_structure_coefficients', extended.canonical_structure_coefficients);
   addCsv('eigenvalues', extended.model?.eigenvalues ? modelEigenRows(extended.model) : []);
-  if (extended.model?.wilks_lambda !== undefined) addCsv('model_discriminant_summary', [{ wilks_lambda: extended.model.wilks_lambda }]);
+  if (extended.model?.wilks_lambda !== undefined) addCsv(twoGroup ? 'model_discriminant_summary' : 'model_canonical_summary', [{ wilks_lambda: extended.model.wilks_lambda }]);
   if (extended.ln_correlation_matrix_determinant !== undefined) addCsv('ln_correlation_matrix_determinant', [{ value: extended.ln_correlation_matrix_determinant }]);
   addCsv('classification_statistics', extended.additional_classification_statistics?.rows);
   if (extended.additional_classification_statistics?.summary) addCsv('classification_statistics_summary', [extended.additional_classification_statistics.summary]);
@@ -6134,22 +7315,10 @@ type ReportOptions = {
   classificationMatrixMode: ClassificationMatrixMode;
   typicalityDisplay: TypicalityDisplaySettings;
   statureUnits: StatureUnits;
-  transformationMode: TransformationMode;
-  checkMeasurementErrors: boolean;
-  outlierDetectionThreshold: string;
-  nearestNeighborCount: string;
-  excludeIdsText: string;
   analystName: string;
-  stepwiseMode: StepwiseMode;
-  stepwiseMinVariables: string;
-  stepwiseMaxVariables: string;
-  stepwiseThreshold: string;
-  stepwiseTurbo: boolean;
-  stepwiseWeighting: StepwiseWeighting;
-  classifyOnlyIfTypF: boolean;
-  classifyOnlyIfTypFThreshold: string;
-  classifyCase: boolean;
-  classificationRateMode: ClassificationRateMode;
+  resultIsStale?: boolean;
+  viewMode: ViewMode;
+  matchFd3AxisDirection?: boolean;
 };
 
 function typicalityDisplayLabel(settings: TypicalityDisplaySettings) {
@@ -6172,13 +7341,24 @@ function classificationRateLabel(mode: string | undefined) {
   return mode === 'resubstitution' ? 'Resubstitution (N, N)' : 'LOO (Jackknife; 1, N-1)';
 }
 
-function operationDisplayName(operation: string | undefined) {
-  if (operation === 'international_crania_dfa') return 'International Crania DFA';
+function classificationAccuracyLabel(result: Record<string, any>): string {
+  const rate = result.classification?.rate_estimation?.method ?? result.classification_rate_estimation;
+  if (result.imported_dataset && result.stepwise?.active && rate === 'loocv') {
+    return 'Leave-one-out accuracy after variable selection';
+  }
+  return `${classificationRateLabel(rate)} accuracy`;
+}
+
+function operationDisplayName(result: AnalyzeResponse | null | undefined) {
+  const operation = result?.operation;
+  const method = analysisMethodShort(analysisGroupCount(result));
+  if (operation === 'imported_dataset_dfa') return caseReportLaneLabel('imported_dataset', result ?? undefined);
+  if (operation === 'international_crania_dfa') return `International Crania ${method}`;
   if (operation === 'postcranial_stature') return 'Postcranial';
-  if (operation === 'custom_reference_dfa') return 'Custom reference DFA';
+  if (operation === 'custom_reference_dfa') return `Custom reference ${method}`;
   if (operation === 'stature') return 'Stature estimation';
-  if (operation === 'postcranial_dfa') return 'Postcranial DFA';
-  if (operation === 'cranial_dfa') return 'Cranial DFA';
+  if (operation === 'postcranial_dfa') return `Postcranial ${method}`;
+  if (operation === 'cranial_dfa') return `Cranial ${method}`;
   return operation ? titleCase(operation) : 'FORDISC 4.0 analysis';
 }
 
@@ -6188,25 +7368,69 @@ function reportGraphModule(result: AnalyzeResponse): ModuleId {
   return 'cranial_fdb_dfa';
 }
 
-function reportSummaryRows(result: AnalyzeResponse, caseId: string, options: ReportOptions) {
+function reportSummaryRows(result: AnalyzeResponse, caseId: string, options: ReportOptions, analysis?: CaseReportAnalysis) {
   return [
     { item: 'Case ID', value: caseId.trim() || '—' },
     { item: 'Analyst', value: options.analystName.trim() || '—' },
-    { item: 'Analysis', value: operationDisplayName(result.operation) },
+    { item: 'Analysis', value: operationDisplayName(result) },
+    ...(analysis ? caseReportCommonSummaryRows(analysis) : []),
     { item: 'Generated', value: new Date().toLocaleString() }
   ];
 }
 
-function analysisSettingsReportRows(result: AnalyzeResponse, options: ReportOptions) {
+function analysisSettingsReportRows(result: AnalyzeResponse, options: ReportOptions, savedSettings?: CaseReportRunSettings) {
   const r = result.result ?? {};
+  if (result.operation === 'imported_dataset_dfa') {
+    const source = r.imported_dataset ?? {};
+    const safeguard = r.classification_safeguard;
+    const labels = importedDatasetDisplayLabels(r);
+    const groups = analysisGroupNames(result).map((code) => labelForDatasetCode(labels, code));
+    const variables = (r.variables_used ?? []).map((code: string) => labelForDatasetCode(labels, code));
+    const rows: Array<Record<string, any>> = [
+      { item: 'Imported dataset', value: importedDatasetName(result) || '—' },
+      { item: 'Selected reference rows', value: source.record_count ?? '—' },
+      { item: 'Reference groups', value: groups.join(', ') },
+      { item: 'Variables used', value: variables.join(', ') },
+      ...importedTransformationRows(result),
+      ...importedRunDetailRows(result),
+      { item: 'Stepwise variable selection', value: r.stepwise?.label ?? 'None' },
+      { item: 'Reference outlier threshold', value: r.outliers?.detection_threshold ?? '—' },
+      { item: 'Classify Case', value: r.classify_case || r.classification?.case_classified ? 'On' : 'Off' },
+      { item: 'Classification rate estimation', value: classificationAccuracyLabel(r) },
+      { item: 'Sort groups', value: options.sortGroupsMode === 'group_name' ? 'Group name' : 'Distance' },
+      { item: 'Classification matrix display', value: options.classificationMatrixMode === 'percentages' ? 'Percentages' : 'Counts' },
+      { item: 'Typicality probabilities displayed', value: typicalityDisplayLabel(options.typicalityDisplay) }
+    ];
+    if (r.stepwise?.active) {
+      rows.push({
+        item: 'Stepwise settings',
+        value: `min ${r.stepwise.min_variables ?? '—'}, max ${r.stepwise.max_variables ?? '—'}, step ${r.stepwise.threshold ?? '—'}, turbo ${r.stepwise.turbo ? 'On' : 'Off'}, weighting ${r.stepwise.weighting ?? 'unweighted'}`
+      });
+    }
+    if (safeguard?.enabled) rows.push({ item: 'Typ. F cutoff used for this run', value: safeguard.threshold });
+    if (!safeguard?.enabled && r.classify_case) rows.push({
+      item: 'Interpreting the predicted group',
+      value: 'The predicted group is the best match among the selected reference groups, even when typicality is low.'
+    });
+    if (source.nearest_neighbor_count !== undefined && r.classify_case) {
+      rows.push({ item: 'Nearest neighbors', value: source.nearest_neighbor_count });
+    }
+    if (Array.isArray(r.outliers?.excluded_ids) && r.outliers.excluded_ids.length) {
+      rows.push({ item: 'Excluded record IDs', value: r.outliers.excluded_ids.join(', ') });
+    }
+    for (const [code, value] of Object.entries(source.unknown_values ?? {})) {
+      rows.push({ item: `Unknown measurement · ${labelForDatasetCode(labels, code)}`, value });
+    }
+    return rows;
+  }
+  const measurementChecking = savedSettings?.measurementChecking === undefined ? 'Unavailable for this run' : savedSettings.measurementChecking ? 'On' : 'Off';
   if (result.operation === 'stature') {
     const statureOptions = r.stature_options ?? {};
-    const level = Number(statureOptions.prediction_interval_level);
     const rows: Array<Record<string, any>> = [
-      { item: 'Measurement checking', value: options.checkMeasurementErrors ? 'On' : 'Off' },
+      { item: 'Measurement checking', value: measurementChecking },
       { item: 'Stature reference sample', value: statureOptions.stature_reference_label ?? '20th C FStats' },
       { item: 'Stature group', value: Array.isArray(statureOptions.resolved_groups) ? statureOptions.resolved_groups.join(', ') : 'Any' },
-      { item: 'Prediction interval', value: Number.isFinite(level) ? `${Math.round(level * 100)}%` : '—' },
+      { item: 'Prediction interval', value: staturePredictionIntervalPercent(statureOptions.prediction_interval_level) || '—' },
       { item: 'Maximum measurements per equation', value: statureOptions.max_terms ?? '—' },
       { item: 'Sort estimates by', value: statureOptions.sort_by === 'r_square' ? 'R-square' : 'Prediction interval' },
       { item: 'Minimum birth year', value: statureOptions.birthyear_min ?? '—' },
@@ -6218,25 +7442,22 @@ function analysisSettingsReportRows(result: AnalyzeResponse, options: ReportOpti
     return rows;
   }
   const rows: Array<Record<string, any>> = [
-    { item: 'Measurement checking', value: options.checkMeasurementErrors ? 'On' : 'Off' },
-    { item: 'Outlier threshold', value: options.outlierDetectionThreshold || '—' },
-    { item: 'Nearest neighbors', value: options.nearestNeighborCount || '—' },
+    { item: 'Measurement checking', value: measurementChecking },
+    { item: 'Outlier threshold', value: r.outliers?.detection_threshold ?? savedSettings?.outlierThreshold ?? 'Unavailable for this run' },
+    { item: 'Nearest neighbors', value: savedSettings?.nearestNeighbors ?? 'Unavailable for this run' },
     { item: 'Sort groups', value: options.sortGroupsMode === 'group_name' ? 'Group name' : 'Distance' },
     { item: 'Classification matrix display', value: options.classificationMatrixMode === 'percentages' ? 'Percentages' : 'Counts' },
     { item: 'Typicality probabilities displayed', value: typicalityDisplayLabel(options.typicalityDisplay) },
-    { item: 'Classify Case', value: (r.classification?.case_classified ?? r.classify_case ?? options.classifyCase) ? 'On' : 'Off' },
-    { item: 'Classification rate estimation', value: r.classification?.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation ?? options.classificationRateMode) },
-    { item: 'Classify only if Typ. F >', value: `${(r.classification_safeguard?.enabled ?? options.classifyOnlyIfTypF) ? 'On' : 'Off'}${(r.classification_safeguard?.enabled ?? options.classifyOnlyIfTypF) ? ` (${r.classification_safeguard?.threshold ?? options.classifyOnlyIfTypFThreshold})` : ''}` },
-    { item: 'Stepwise variable selection', value: r.stepwise?.label ?? stepwiseModeLabel(options.stepwiseMode) }
+    { item: 'Classify Case', value: (r.classification?.case_classified ?? r.classify_case) === false ? 'Off' : 'On' },
+    { item: 'Classification rate estimation', value: r.classification?.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation) },
+    { item: 'Classify only if Typ. F >', value: r.classification_safeguard?.enabled ? `On (${r.classification_safeguard.threshold})` : 'Off' },
+    { item: 'Stepwise variable selection', value: r.stepwise?.label ?? 'None' }
   ];
   if (r.stepwise?.active) {
     rows.push({ item: 'Stepwise selected variables', value: Array.isArray(r.stepwise.selected_variables) ? r.stepwise.selected_variables.join(', ') : '—' });
     rows.push({ item: 'Stepwise settings', value: `min ${r.stepwise.min_variables ?? '—'}, max ${r.stepwise.max_variables ?? '—'}, step ${r.stepwise.threshold ?? '—'}, turbo ${r.stepwise.turbo ? 'On' : 'Off'}, weighting ${r.stepwise.weighting ?? 'unweighted'}` });
   }
-  if (!r.stepwise?.active && options.stepwiseMode !== 'none') {
-    rows.push({ item: 'Stepwise settings', value: `min ${options.stepwiseMinVariables || '—'}, max ${options.stepwiseMaxVariables || '—'}, step ${options.stepwiseThreshold || '—'}, turbo ${options.stepwiseTurbo ? 'On' : 'Off'}, weighting ${options.stepwiseWeighting}` });
-  }
-  rows.push({ item: 'Transformation', value: r.transformation && r.transformation !== 'none' ? String(r.transformation).toUpperCase() : 'None' });
+  rows.push({ item: 'Transformation', value: r.transformation && r.transformation !== 'none' ? String(r.transformation).toUpperCase() : 'None' }, ...shapeDetailsRows(r));
   if (r.best_estimate || result.operation === 'stature' || result.operation === 'postcranial_stature') rows.push({ item: 'Stature display units', value: statureUnitLongLabel(options.statureUnits) });
   if (Array.isArray(r.measurements_removed) && r.measurements_removed.length) rows.push({ item: 'Measurements removed', value: r.measurements_removed.join(', ') });
   if (Array.isArray(r.variables_used)) rows.push({ item: 'Variables used', value: r.variables_used.join(', ') });
@@ -6249,22 +7470,26 @@ function analysisSettingsReportRows(result: AnalyzeResponse, options: ReportOpti
     if (r.custom_reference.group_column) rows.push({ item: 'Custom reference group field', value: r.custom_reference.group_column });
     if (r.custom_reference.id_column) rows.push({ item: 'Custom reference ID field', value: r.custom_reference.id_column });
   }
-  if (r.outliers?.excluded_ids?.length) rows.push({ item: 'Excluded IDs', value: r.outliers.excluded_ids.join(', ') });
-  else if (parseExcludeIds(options.excludeIdsText).length) rows.push({ item: 'Excluded IDs', value: parseExcludeIds(options.excludeIdsText).join(', ') });
+  const excludedIds = r.outliers?.excluded_ids ?? savedSettings?.excludedIds;
+  if (excludedIds?.length) rows.push({ item: 'Excluded IDs', value: excludedIds.join(', ') });
   return rows;
 }
 
 function classificationSummaryRows(result: AnalyzeResponse, options: ReportOptions) {
   const r = result.result ?? {};
   const classification = r.classification;
-  const topRelationship = Array.isArray(r.relationship) ? r.relationship[0] : null;
+  const relationship = Array.isArray(r.relationship) ? r.relationship : [];
+  const topRelationship = (result.operation === 'imported_dataset_dfa'
+    ? relationship.find((row: Record<string, any>) => row.group === classification?.predicted_group)
+    : undefined) ?? relationship[0];
   const rows: Array<Record<string, any>> = [];
   if (!classification && !topRelationship) return rows;
-  const caseClassified = classification?.case_classified !== false;
+  const caseClassified = result.operation === 'imported_dataset_dfa' ? r.classify_case : classification?.case_classified !== false;
   if (!caseClassified) {
     rows.push({ item: 'Classification mode', value: 'Group classification only' });
   } else if (classification?.predicted_group !== undefined) {
-    rows.push({ item: 'Predicted group', value: classification.predicted_group });
+    const group = classification.predicted_group;
+    rows.push({ item: 'Predicted group', value: typeof group === 'string' ? importedDisplayLabel(result, group) : group });
   }
   if (caseClassified && r.classification_safeguard?.triggered) rows.push({ item: 'Classification safeguard', value: r.classification_safeguard.message ?? 'Classification withheld by Typ. F safeguard.' });
   if (caseClassified && topRelationship?.posterior_probability !== undefined) rows.push({ item: 'Posterior probability', value: formatProbability(topRelationship.posterior_probability) });
@@ -6273,8 +7498,8 @@ function classificationSummaryRows(result: AnalyzeResponse, options: ReportOptio
   if (caseClassified && options.typicalityDisplay.ranked && topRelationship?.typicality_ranked !== undefined) rows.push({ item: 'Typ. R', value: formatProbability(topRelationship.typicality_ranked) });
   if (caseClassified && options.typicalityDisplay.ranked && topRelationship?.typicality_rank && topRelationship?.typicality_rank_denominator) rows.push({ item: 'Rank', value: `${topRelationship.typicality_rank}/${topRelationship.typicality_rank_denominator}` });
   if (classification?.total_correct) {
-    const label = classification.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation ?? options.classificationRateMode);
-    rows.push({ item: `${label} accuracy`, value: `${classification.total_correct.percent?.toFixed?.(1) ?? '—'}% (${classification.total_correct.correct}/${classification.total_correct.total})` });
+    const label = r.imported_dataset ? classificationAccuracyLabel(r) : `${classification.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation)} accuracy`;
+    rows.push({ item: label, value: `${classification.total_correct.percent?.toFixed?.(1) ?? '—'}% (${classification.total_correct.correct}/${classification.total_correct.total})` });
   }
   return rows;
 }
@@ -6288,8 +7513,8 @@ function statureSummaryRows(result: AnalyzeResponse, units: StatureUnits) {
     { item: 'Stature group', value: Array.isArray(options.resolved_groups) ? options.resolved_groups.join(', ') : 'Any' },
     { item: 'Sort by', value: options.sort_by === 'r_square' ? 'R²' : 'Prediction interval' },
     { item: 'Best stature estimate', value: `${formatStatureCell('Point_Est', best.Point_Est, units)} ${statureUnitAbbreviation(units)}` },
-    { item: 'Prediction interval', value: `${formatStatureCell('L', best.L, units)}–${formatStatureCell('U', best.U, units)} ${statureUnitAbbreviation(units)}` },
-    { item: 'Prediction interval width', value: `${formatStatureCell('PI', best.PI, units)} ${statureUnitAbbreviation(units)}` },
+    { item: staturePredictionIntervalLabel(options.prediction_interval_level), value: `${formatStatureCell('L', best.L, units)}–${formatStatureCell('U', best.U, units)} ${statureUnitAbbreviation(units)}` },
+    { item: 'Prediction interval half-width', value: formatStatureIntervalHalfWidth(best.PI, units) },
     { item: 'Equation', value: best.Measurement ?? '—' },
     { item: 'Equation value', value: formatStatureCell('Value', best.Value, units) },
     { item: 'Equations evaluated', value: result.result?.stature_result_count ?? result.result?.result_count ?? '—' }
@@ -6305,7 +7530,7 @@ function warningReportRows(result: AnalyzeResponse) {
   for (const warning of validation.warnings ?? []) rows.push({ type: 'Input warning', message: warning.message ?? JSON.stringify(warning) });
   if (r.case_representation_warning?.message) rows.push({ type: 'Reference fit', message: r.case_representation_warning.message });
   if (r.classification_safeguard?.triggered) rows.push({ type: 'Classification safeguard', message: r.classification_safeguard.message ?? 'Classification withheld by Typ. F safeguard.' });
-  if (Array.isArray(r.measurements_removed) && r.measurements_removed.length) rows.push({ type: 'Measurements removed', message: `${r.measurements_removed.join(', ')} removed during DFA because the selected reference groups had insufficient complete sample sizes.` });
+  if (Array.isArray(r.measurements_removed) && r.measurements_removed.length) rows.push({ type: 'Measurements removed', message: `${r.measurements_removed.join(', ')} removed during ${analysisMethodShort(analysisGroupCount(result))} because the selected reference groups had insufficient complete sample sizes.` });
   const outlierWarning = r.outliers?.warning ?? r.extended_results?.outliers?.warning;
   if (outlierWarning) rows.push({ type: 'Reference-sample outliers', message: outlierWarning });
   return rows;
@@ -6314,17 +7539,19 @@ function warningReportRows(result: AnalyzeResponse) {
 function measurementCheckReportRows(result: AnalyzeResponse) {
   const rows = result.result?.measurement_checks;
   if (!Array.isArray(rows)) return [];
+  const shapeScale = usesShapeMeasurementScale(result.result);
   return rows.map((row) => {
     const marker = String(row.check_marker ?? row.check ?? formatSignedSd(row.standard_deviations_from_mean));
     const out: Record<string, any> = {
       variable: row.variable ?? '—',
       current_case: formatCell(row.current_case ?? row.value),
       check: marker,
-      __deviation: marker || Number(row.standard_deviations_from_mean)
+      __deviation: marker || Number(row.standard_deviations_from_mean),
+      __shape_scale: shapeScale
     };
     const groupMeans = row.group_means ?? {};
     for (const group of Object.keys(groupMeans)) out[group] = formatOneDecimalCell(groupMeans[group]);
-    if (row.df_weight !== null && row.df_weight !== undefined) out.df_weights = formatCell(row.df_weight);
+    if (analysisGroupCount(result) === 2 && row.df_weight !== null && row.df_weight !== undefined) out.df_weights = formatCell(row.df_weight);
     if (row.relative_group_importance_percent !== null && row.relative_group_importance_percent !== undefined) out.gs_imp_percent = formatOneDecimalCell(row.relative_group_importance_percent);
     if (row.relative_case_importance_percent !== null && row.relative_case_importance_percent !== undefined) out.cc_imp_percent = formatOneDecimalCell(row.relative_case_importance_percent);
     return out;
@@ -6334,13 +7561,17 @@ function measurementCheckReportRows(result: AnalyzeResponse) {
 function relationshipReportRows(result: AnalyzeResponse, options: ReportOptions) {
   const rows = result.result?.relationship;
   if (!Array.isArray(rows)) return [];
-  const topGroup = String(rows[0]?.group ?? '');
-  return sortedRelationshipRows(rows, options.sortGroupsMode).map((row) => {
+  const imported = result.operation === 'imported_dataset_dfa';
+  const topGroup = imported ? String(result.result?.classification?.predicted_group ?? '') : String(rows[0]?.group ?? '');
+  const labels = importedDatasetDisplayLabels(result.result);
+  const label = (group: unknown) => labelForDatasetCode(labels, String(group ?? '—'));
+  const ordered = sortedRelationshipRows(rows, options.sortGroupsMode, labels);
+  return ordered.map((row) => {
     const ranked = formatProbability(row.typicality_ranked);
     const rankText = row.typicality_rank && row.typicality_rank_denominator ? `${ranked} (${row.typicality_rank}/${row.typicality_rank_denominator})` : ranked;
     const out: Record<string, any> = {
-      group: row.group ?? '—',
-      classified_into: String(row.group ?? '') === topGroup ? topGroup : '',
+      group: label(row.group),
+      classified_into: topGroup && String(row.group ?? '') === topGroup ? label(topGroup) : '',
       distance_from: formatNumber(row.d_squared),
       posterior: formatProbability(row.posterior_probability)
     };
@@ -6357,7 +7588,7 @@ function classificationMatrixReportRows(result: AnalyzeResponse, options: Report
   if (!classification) return [];
   const rows = classificationMatrixRowsForDisplay(classification, options.classificationMatrixMode);
   const totalLine = classificationMatrixTotalLine(classification, result.result?.classification?.rate_estimation);
-  if (totalLine) rows.push({ 'From Group': 'Total Correct', 'Total Number': String(totalLine).replace(/^Total Correct:\s*/i, '') });
+  if (totalLine) rows.push({ 'From Group': 'Total Correct', 'Total Number': String(totalLine).replace(/^Total Correct:\s*/i, ''), __total_correct: true });
   return rows;
 }
 
@@ -6391,28 +7622,30 @@ function relationshipReportHtml(title: string, rows: Array<Record<string, any>>)
   return `<section class="report-section"><h2>${escapeHtml(title)}</h2><table class="report-table fd3-relationship-report-table"><caption class="sr-only">${escapeHtml(title)}</caption><thead><tr><th scope="col" rowspan="2">Group</th><th scope="col" rowspan="2">Classified<br/>into</th><th scope="col" rowspan="2">Distance<br/>from</th><th scope="colgroup" class="relationship-probability-header" colspan="${probabilityColumns.length}">Probabilities</th></tr><tr>${probabilityColumns.map((column) => `<th scope="col" class="relationship-probability-cell">${escapeHtml(column === 'posterior' ? 'Posterior' : column === 'typ_f' ? 'Typ. F' : column === 'typ_chi' ? 'Typ. χ²' : 'Typ. R')}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr><th scope="row">${escapeHtml(formatCell(row.group))}</th><td class="relationship-classified-cell">${escapeHtml(formatCell(row.classified_into))}</td><td class="relationship-distance-cell">${escapeHtml(formatCell(row.distance_from))}</td>${probabilityColumns.map((column) => `<td class="relationship-probability-cell">${reportCellHtml(column, row[column], true)}</td>`).join('')}</tr>`).join('')}</tbody></table></section>`;
 }
 
-function classificationMatrixReportHtml(title: string, rows: Array<Record<string, any>>) {
+function classificationMatrixReportHtml(title: string, rows: Array<Record<string, any>>, labels?: ImportedDisplayLabels) {
   if (!rows.length) return '';
-  const totalRow = rows.find((row) => String(row['From Group'] ?? '').trim() === 'Total Correct');
+  const totalRow = rows.find((row) => row.__total_correct);
   const bodyRows = totalRow ? rows.filter((row) => row !== totalRow) : rows;
   if (!bodyRows.length) return '';
   const columns = Array.from(new Set(bodyRows.flatMap((row) => Object.keys(row))));
   const groupColumns = columns.filter((column) => !['From Group', 'Total Number', 'Correct'].includes(column));
   const totalText = totalRow ? `Total Correct: ${String(totalRow['Total Number'] ?? '').trim()}` : '';
   const modeLabel = /%/.test(title) ? '(%)' : '(counts)';
-  return `<section class="report-section"><h2>${escapeHtml(title)}</h2><table class="report-table fd3-classification-matrix-report-table"><caption class="sr-only">${escapeHtml(title)}</caption><thead><tr><th scope="col" rowspan="2">From<br/>Group</th><th scope="col" rowspan="2">Total<br/>Number</th><th scope="colgroup" class="fd3-matrix-into-group-header" colspan="${Math.max(groupColumns.length, 1)}">Into Group ${escapeHtml(modeLabel)}</th><th scope="col" rowspan="2">Correct</th></tr><tr>${groupColumns.map((column) => `<th scope="col">${escapeHtml(column)}</th>`).join('')}</tr></thead><tbody>${bodyRows.map((row) => `<tr><th scope="row">${escapeHtml(formatCell(row['From Group']))}</th><td class="fd3-matrix-total-number">${escapeHtml(formatCell(row['Total Number']))}</td>${groupColumns.map((column) => `<td class="fd3-matrix-group-value">${escapeHtml(formatCell(row[column]))}</td>`).join('')}<td class="fd3-matrix-correct">${escapeHtml(formatCell(row.Correct))}</td></tr>`).join('')}</tbody>${totalText ? `<tfoot><tr><td colspan="${Math.max(columns.length, 1)}" class="fd3-matrix-total-correct-line">${escapeHtml(totalText)}</td></tr></tfoot>` : ''}</table></section>`;
+  return `<section class="report-section"><h2>${escapeHtml(title)}</h2><table class="report-table fd3-classification-matrix-report-table"><caption class="sr-only">${escapeHtml(title)}</caption><thead><tr><th scope="col" rowspan="2">From<br/>Group</th><th scope="col" rowspan="2">Total<br/>Number</th><th scope="colgroup" class="fd3-matrix-into-group-header" colspan="${Math.max(groupColumns.length, 1)}">Into Group ${escapeHtml(modeLabel)}</th><th scope="col" rowspan="2">Correct</th></tr><tr>${groupColumns.map((column) => `<th scope="col">${escapeHtml(labelForDatasetCode(labels, column))}</th>`).join('')}</tr></thead><tbody>${bodyRows.map((row) => `<tr><th scope="row">${escapeHtml(formatCell(importedTableCellLabel(labels, 'From Group', row['From Group'])))}</th><td class="fd3-matrix-total-number">${escapeHtml(formatCell(row['Total Number']))}</td>${groupColumns.map((column) => `<td class="fd3-matrix-group-value">${escapeHtml(formatCell(row[column]))}</td>`).join('')}<td class="fd3-matrix-correct">${escapeHtml(formatCell(row.Correct))}</td></tr>`).join('')}</tbody>${totalText ? `<tfoot><tr><td colspan="${Math.max(columns.length, 1)}" class="fd3-matrix-total-correct-line">${escapeHtml(totalText)}</td></tr></tfoot>` : ''}</table></section>`;
 }
 
-function htmlTable(title: string, rows: Array<Record<string, any>>, statureUnits: StatureUnits = 'in') {
+function htmlTable(title: string, rows: Array<Record<string, any>>, statureUnits: StatureUnits = 'in', labels?: ImportedDisplayLabels, statureLevel?: number) {
   if (!rows.length) return '';
   const isClassificationMatrix = /^Classification Matrix/i.test(title);
-  if (isClassificationMatrix) return classificationMatrixReportHtml(title, rows);
+  if (isClassificationMatrix) return classificationMatrixReportHtml(title, rows, labels);
   if (title === 'Multigroup Classification') return relationshipReportHtml(title, rows);
   const isRelationshipTable = title === 'FD4 Classification' || title === 'Multigroup Classification';
   const columns = Array.from(new Set(rows.flatMap((row) => Object.keys(row)))).filter((column) => !column.startsWith('__'));
   const tableClass = title === 'Measurement Checks'
     ? 'report-table measurement-check-report-table'
     : 'report-table';
+  const shapeScale = title === 'Measurement Checks' && rows[0].__shape_scale;
+  const caption = shapeScale ? SHAPE_MEASUREMENT_CHECKS_NOTE : title;
   const bodyRows = rows.map((row) => {
     const deviationClass = title === 'Measurement Checks' ? measurementDeviationClass(row.__deviation) : '';
     const explicitOutlierWarning = title === 'Warnings and Checks' && /outlier/i.test(String(row.type ?? ''));
@@ -6426,22 +7659,23 @@ function htmlTable(title: string, rows: Array<Record<string, any>>, statureUnits
         : `<td class="${measurementCellClass.trim()}">${content}</td>`;
     }).join('')}</tr>`;
   }).join('');
-  return `<section class="report-section"><h2>${escapeHtml(title)}</h2><table class="${tableClass}"><caption class="sr-only">${escapeHtml(title)}</caption><thead><tr>${columns.map((column) => `<th scope="col">${escapeHtml(statureAwareTableHeader(title, column, statureUnits))}</th>`).join('')}</tr></thead><tbody>${bodyRows}</tbody></table></section>`;
+  return `<section class="report-section"><h2>${escapeHtml(title)}</h2><table class="${tableClass}"><caption class="${shapeScale ? 'case-analysis-summary-note' : 'sr-only'}">${escapeHtml(caption)}</caption><thead><tr>${columns.map((column) => `<th scope="col">${escapeHtml(statureAwareTableHeader(title, column, statureUnits, statureLevel))}</th>`).join('')}</tr></thead><tbody>${bodyRows}</tbody></table></section>`;
 }
 
-function textTable(title: string, rows: Array<Record<string, any>>, statureUnits: StatureUnits = 'in') {
+function textTable(title: string, rows: Array<Record<string, any>>, statureUnits: StatureUnits = 'in', labels?: ImportedDisplayLabels, statureLevel?: number) {
   if (!rows.length) return '';
   const columns = Array.from(new Set(rows.flatMap((row) => Object.keys(row)))).filter((column) => !column.startsWith('__'));
   return [
     `\n${title}`,
-    columns.map((column) => statureAwareTableHeader(title, column, statureUnits)).join('\t'),
-    ...rows.map((row) => columns.map((column) => String(formatTableCell(title, column, row[column], statureUnits))).join('\t'))
+    ...(title === 'Measurement Checks' && rows[0].__shape_scale ? [SHAPE_MEASUREMENT_CHECKS_NOTE] : []),
+    columns.map((column) => labelForDatasetCode(labels, statureAwareTableHeader(title, column, statureUnits, statureLevel))).join('\t'),
+    ...rows.map((row) => columns.map((column) => String(formatTableCell(title, column, importedTableCellLabel(labels, column, row[column]), statureUnits))).join('\t'))
   ].join('\n');
 }
 
 
-function buildReportGraphHtml(result: AnalyzeResponse, statureUnits: StatureUnits = 'in') {
-  const figures = buildReportGraphObjects(result, statureUnits);
+function buildReportGraphHtml(result: AnalyzeResponse, statureUnits: StatureUnits = 'in', viewMode: ViewMode = 'standard') {
+  const figures = buildReportGraphObjects(result, statureUnits, viewMode);
   if (!figures.length) return '';
   return `<section class="report-graphs"><h2>Graph Snapshots</h2>${figures.map((figure) => `<figure class="report-graph"><figcaption>${escapeHtml(figure.title)}</figcaption>${figure.content}</figure>`).join('')}</section>`;
 }
@@ -6452,20 +7686,28 @@ function ensureSvgDocument(svg: string) {
   return clean.startsWith('<?xml') ? clean : `<?xml version="1.0" encoding="UTF-8"?>\n${clean}`;
 }
 
-function buildReportGraphFiles(result: AnalyzeResponse, baseName: string, statureUnits: StatureUnits = 'in') {
-  return buildReportGraphObjects(result, statureUnits).map((figure) => ({ name: `graphs/${baseName}_${figure.fileName}`, content: ensureSvgDocument(figure.content) }));
+function buildReportGraphFiles(result: AnalyzeResponse, baseName: string, statureUnits: StatureUnits = 'in', viewMode: ViewMode = 'standard', matchFd3AxisDirection = true) {
+  return buildReportGraphObjects(result, statureUnits, viewMode, matchFd3AxisDirection).map((figure) => ({ name: `graphs/${baseName}_${figure.fileName}`, content: ensureSvgDocument(figure.content) }));
 }
 
-function buildReportGraphObjects(result: AnalyzeResponse, statureUnits: StatureUnits = 'in'): CaseReportGraphSnapshot[] {
+function buildReportGraphObjects(result: AnalyzeResponse, statureUnits: StatureUnits = 'in', viewMode: ViewMode = 'standard', matchFd3AxisDirection = true): CaseReportGraphSnapshot[] {
   const figures: CaseReportGraphSnapshot[] = [];
-  const colorMap = reportGraphColorMap(result);
-  const dfaSvg = buildReportDfaSvg(result, colorMap);
-  if (dfaSvg) figures.push({ title: result.operation === 'custom_reference_dfa' ? 'Custom Reference DFA Graph Snapshot' : 'DFA Graph Snapshot', fileName: 'dfa_graph.svg', content: dfaSvg });
+  const colorMap = reportGraphColorMap(result, viewMode);
+  const groupCount = analysisGroupCount(result);
+  const orientationMultiplier = canonicalOrientationMultiplier(groupCount, matchFd3AxisDirection);
+  const dfaSvg = buildReportDfaSvg(result, colorMap, orientationMultiplier);
+  const method = analysisMethodShort(groupCount);
+  if (dfaSvg) {
+    const title = result.operation === 'imported_dataset_dfa'
+      ? `${caseReportLaneLabel('imported_dataset', result)} Graph Snapshot`
+      : result.operation === 'custom_reference_dfa' ? `Custom Reference ${method} Graph Snapshot` : `${method} Graph Snapshot`;
+    figures.push({ title, fileName: 'classification_graph.svg', content: dfaSvg });
+  }
   const ternarySvg = buildReportTernarySvg(result, colorMap);
   if (ternarySvg) figures.push({ title: 'Ternary Plot Snapshot', fileName: 'ternary_plot.svg', content: ternarySvg });
   const dendrogramSvg = buildReportDendrogramSvg(result, colorMap);
   if (dendrogramSvg) figures.push({ title: 'Dendrogram Snapshot', fileName: 'dendrogram.svg', content: dendrogramSvg });
-  const threeD = buildReportCanonical3dSvg(result, colorMap);
+  const threeD = buildReportCanonical3dSvg(result, colorMap, orientationMultiplier);
   if (threeD) figures.push({ title: '3D Canonical Plot Snapshot', fileName: 'canonical_3d_plot.svg', content: threeD });
 
   const selectedStatureGraph = getReportSelectedStatureGraph(result);
@@ -6476,16 +7718,16 @@ function buildReportGraphObjects(result: AnalyzeResponse, statureUnits: StatureU
   return figures;
 }
 
-function buildRunLogGraphSnapshots(result: AnalyzeResponse, statureUnits: StatureUnits): CaseReportGraphSnapshot[] {
+function buildRunLogGraphSnapshots(result: AnalyzeResponse, statureUnits: StatureUnits, viewMode: ViewMode, matchFd3AxisDirection = true): CaseReportGraphSnapshot[] {
   try {
-    return buildReportGraphObjects(result, statureUnits).map((snapshot) => ({ ...snapshot }));
+    return buildReportGraphObjects(result, statureUnits, viewMode, matchFd3AxisDirection).map((snapshot) => ({ ...snapshot }));
   } catch (error) {
     console.warn('FORDISC could not retain report graph snapshots for this completed run.', error);
     return [];
   }
 }
 
-function reportPointNumber(point: Record<string, any>, key: string) {
+function reportPointNumber(point: Record<string, any> | null, key: string) {
   const value = Number(point?.[key]);
   return Number.isFinite(value) ? value : null;
 }
@@ -6494,18 +7736,23 @@ function reportPointGroup(point: Record<string, any>) {
   return String(point?.Pop ?? point?.group ?? point?._row ?? '?');
 }
 
-function reportGraphColorMap(result: AnalyzeResponse): GraphColorMap {
+function reportGraphColorMap(result: AnalyzeResponse, viewMode: ViewMode = 'standard'): GraphColorMap {
   const graphData = result.result?.graph_data ?? result.result?.extended_results ?? {};
   const labels: string[] = Array.isArray(result.result?.groups) ? result.result.groups.map(String) : [];
   for (const key of ['reference_canonical_scores', 'group_mean_canonical_scores', 'reference_posterior_probabilities']) {
     const rows = Array.isArray(graphData?.[key]) ? graphData[key] : [];
-    labels.push(...rows.map((row: Record<string, any>) => reportPointGroup(row)).filter((label: string) => label && label !== '?'));
+    for (const row of rows) {
+      const label = reportPointGroup(row);
+      if (label && label !== '?') labels.push(label);
+    }
   }
   const pairwiseRows = Array.isArray(graphData?.pairwise_mahalanobis) ? graphData.pairwise_mahalanobis : [];
   labels.push(...pairwiseRows.map((row: Record<string, any>) => String(row.Group ?? row.Pop ?? row.group ?? '')).filter(Boolean));
   const relationshipRows = Array.isArray(result.result?.relationship) ? result.result.relationship : [];
   labels.push(...relationshipRows.map((row: Record<string, any>) => String(row.group ?? '')).filter(Boolean));
-  return buildGraphColorMap(labels);
+  // Reports remain white and printer-friendly. Dark viewing modes therefore use the
+  // same dark-on-light accessible palette and redundant cues as CVD mode.
+  return buildGraphColorMap(labels, isDarkViewMode(viewMode) ? 'color_vision' : viewMode);
 }
 
 function scaleLinear(value: number, min: number, max: number, outMin: number, outMax: number) {
@@ -6513,22 +7760,41 @@ function scaleLinear(value: number, min: number, max: number, outMin: number, ou
   return outMin + ((value - min) / (max - min)) * (outMax - outMin);
 }
 
-function buildReportDfaSvg(result: AnalyzeResponse, colorMap: GraphColorMap) {
+function reportMarkerSvg(label: string, x: number, y: number, size: number, colorMap: GraphColorMap, opacity = 0.85) {
+  const color = graphColorFor(label, undefined, colorMap);
+  if (colorMap.mode !== 'color_vision') return `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${size}" fill="${color}" fill-opacity="${opacity}"/>`;
+  const shape = graphMarkerIndex(label, colorMap) % 6;
+  const stroke = '#111827';
+  if (shape === 1) return `<rect x="${(x-size).toFixed(2)}" y="${(y-size).toFixed(2)}" width="${size*2}" height="${size*2}" fill="${color}" fill-opacity="${opacity}" stroke="${stroke}" stroke-width="0.55"/>`;
+  if (shape === 2) return `<path d="M ${x.toFixed(2)} ${(y-size*1.2).toFixed(2)} L ${(x+size*1.1).toFixed(2)} ${(y+size).toFixed(2)} L ${(x-size*1.1).toFixed(2)} ${(y+size).toFixed(2)} Z" fill="${color}" fill-opacity="${opacity}" stroke="${stroke}" stroke-width="0.55"/>`;
+  if (shape === 3) return `<path d="M ${x.toFixed(2)} ${(y-size*1.25).toFixed(2)} L ${(x+size*1.25).toFixed(2)} ${y.toFixed(2)} L ${x.toFixed(2)} ${(y+size*1.25).toFixed(2)} L ${(x-size*1.25).toFixed(2)} ${y.toFixed(2)} Z" fill="${color}" fill-opacity="${opacity}" stroke="${stroke}" stroke-width="0.55"/>`;
+  if (shape === 4) return `<path d="M ${(x-size).toFixed(2)} ${(y-size).toFixed(2)} L ${(x+size).toFixed(2)} ${(y+size).toFixed(2)} M ${(x+size).toFixed(2)} ${(y-size).toFixed(2)} L ${(x-size).toFixed(2)} ${(y+size).toFixed(2)}" fill="none" stroke="${color}" stroke-width="1.35" stroke-linecap="round"/>`;
+  if (shape === 5) return `<path d="M ${(x-size).toFixed(2)} ${y.toFixed(2)} L ${(x+size).toFixed(2)} ${y.toFixed(2)} M ${x.toFixed(2)} ${(y-size).toFixed(2)} L ${x.toFixed(2)} ${(y+size).toFixed(2)}" fill="none" stroke="${color}" stroke-width="1.35" stroke-linecap="round"/>`;
+  return `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${size}" fill="${color}" fill-opacity="${opacity}" stroke="${stroke}" stroke-width="0.55"/>`;
+}
+
+function buildReportDfaSvg(result: AnalyzeResponse, colorMap: GraphColorMap, orientationMultiplier: 1 | -1) {
   const ext = result.result?.extended_results ?? {};
+  const labels = importedDatasetDisplayLabels(result.result);
   const referencePoints = Array.isArray(ext.reference_canonical_scores) ? ext.reference_canonical_scores : [];
   const centroids = Array.isArray(ext.group_mean_canonical_scores) ? ext.group_mean_canonical_scores : [];
   const casePointRaw = ext.case_canonical_score ?? result.result?.case_canonical_score ?? null;
   const casePoint = Array.isArray(casePointRaw) ? casePointRaw[0] : casePointRaw;
   const module = reportGraphModule(result);
-  const groupLabels = Array.from(new Set(referencePoints.map((point: Record<string, any>) => reportPointGroup(point)).filter(Boolean)));
+  const groupLabels = Array.from(new Set<string>(referencePoints.map((point: Record<string, any>) => reportPointGroup(point)).filter(Boolean)));
   if (referencePoints.length && groupLabels.length === 2) {
-    return buildReportTwoGroupHistogramSvg(referencePoints, casePoint ?? null, module, colorMap);
+    return buildReportTwoGroupHistogramSvg(referencePoints, casePoint ?? null, module, colorMap, labels);
   }
-  if ((referencePoints.length || centroids.length) && casePoint && reportPointNumber(casePoint, 'LD1') !== null && reportPointNumber(casePoint, 'LD2') !== null) {
+  const scoreSample = labels ? referencePoints[0] ?? centroids[0] : casePoint;
+  if ((referencePoints.length || centroids.length) && scoreSample && reportPointNumber(scoreSample, 'LD1') !== null && reportPointNumber(scoreSample, 'LD2') !== null) {
     const eigenvalueProportions = Array.isArray(result.result?.model_summary?.eigenvalue_proportions)
       ? result.result.model_summary.eigenvalue_proportions
       : Array.isArray(ext?.model?.eigenvalue_proportions) ? ext.model.eigenvalue_proportions : [];
-    return buildReportCanonicalScatterSvg(referencePoints, centroids, casePoint, module, colorMap, eigenvalueProportions, -1);
+    return buildReportCanonicalScatterSvg(referencePoints, centroids, casePoint ?? null, module, colorMap, eigenvalueProportions, orientationMultiplier, labels);
+  }
+  if (labels && referencePoints.some((point: Record<string, any>) => reportPointNumber(point, 'LD1') !== null)) {
+    const svg = renderToStaticMarkup(<SingleAxisScorePlot referencePoints={referencePoints} casePoint={casePoint ?? null} groups={groupLabels} labels={labels} colorMap={colorMap} orientationMultiplier={orientationMultiplier} />);
+    return svg.replace(/^<svg([^>]*)>/, '<svg xmlns="http://www.w3.org/2000/svg"$1><style>.plot-axis{stroke:#222}.plot-grid-line{stroke:#e3e9ef}.plot-tick-label{font:11px sans-serif}.axis-label{font:bold 12px sans-serif}</style>');
   }
   const relationshipSvg = buildReportRelationshipSvg(result, module, colorMap);
   if (relationshipSvg) return relationshipSvg;
@@ -6538,7 +7804,8 @@ function buildReportDfaSvg(result: AnalyzeResponse, colorMap: GraphColorMap) {
 function buildReportRelationshipSvg(result: AnalyzeResponse, module: ModuleId, colorMap: GraphColorMap) {
   const rows = Array.isArray(result.result?.relationship) ? sortedRelationshipRows(result.result.relationship, 'distance').slice(0, 12) : [];
   if (!rows.length) return '';
-  const relationshipLabels = rows.map((row: Record<string, any>) => String(row.group ?? '—'));
+  const labels = importedDatasetDisplayLabels(result.result);
+  const relationshipLabels = rows.map((row: Record<string, any>) => labelForDatasetCode(labels, String(row.group ?? '—')));
   const chartLeft = Math.min(210, svgLabelColumnLeft(relationshipLabels, 95, 210));
   const chart = { left: chartLeft, top: 42, width: 525 - chartLeft, rowHeight: 24 };
   const height = chart.top + rows.length * chart.rowHeight + 56;
@@ -6552,22 +7819,21 @@ function buildReportRelationshipSvg(result: AnalyzeResponse, module: ModuleId, c
       const posterior = Number(row.posterior_probability);
       const y = chart.top + index * chart.rowHeight;
       const barWidth = Math.max(2, (d2 / maxD2) * chart.width);
-      return `<g><text x="${chart.left - 10}" y="${y + 15}" text-anchor="end" font-size="11" font-weight="700" fill="#334155">${escapeHtml(group)}</text><rect x="${chart.left}" y="${y + 4}" width="${barWidth.toFixed(2)}" height="14" fill="${graphColorFor(group, module, colorMap)}" opacity="0.75"/><text x="${(chart.left + barWidth + 6).toFixed(2)}" y="${y + 15}" font-size="11" fill="#334155">D² ${formatNumber(d2)}${Number.isFinite(posterior) ? ` · PP ${formatProbability(posterior)}` : ''}</text></g>`;
+      return `<g><text x="${chart.left - 10}" y="${y + 15}" text-anchor="end" font-size="11" font-weight="700" fill="#334155">${escapeHtml(relationshipLabels[index])}</text><rect x="${chart.left}" y="${y + 4}" width="${barWidth.toFixed(2)}" height="14" fill="${graphColorFor(group, module, colorMap)}" opacity="0.75"/><text x="${(chart.left + barWidth + 6).toFixed(2)}" y="${y + 15}" font-size="11" fill="#334155">D² ${formatNumber(d2)}${Number.isFinite(posterior) ? ` · PP ${formatProbability(posterior)}` : ''}</text></g>`;
     }).join('')}
   </svg>`;
 }
 
-function buildReportTwoGroupHistogramSvg(referencePoints: Array<Record<string, any>>, casePoint: Record<string, any> | null, module: ModuleId, colorMap: GraphColorMap) {
+function buildReportTwoGroupHistogramSvg(referencePoints: Array<Record<string, any>>, casePoint: Record<string, any> | null, module: ModuleId, colorMap: GraphColorMap, labels?: ImportedDisplayLabels) {
   const points = referencePoints
     .map((point, index) => ({ id: String(point.RecID ?? point.ID ?? index), group: reportPointGroup(point), score: reportPointNumber(point, 'LD1') }))
     .filter((point) => point.score !== null) as Array<{ id: string; group: string; score: number }>;
   const groups = Array.from(new Set(points.map((point) => point.group))).slice(0, 2);
   const caseScore = casePoint ? reportPointNumber(casePoint, 'LD1') : null;
   if (groups.length !== 2 || !points.length) return '';
-  const binWidth = 0.5;
   const scores = [...points.map((point) => point.score), ...(caseScore !== null ? [caseScore] : [])];
-  const minScore = Math.min(...scores);
-  const maxScore = Math.max(...scores);
+  const [minScore, maxScore] = scoreBounds(scores);
+  const binWidth = labels ? Math.max(0.5, (maxScore - minScore) / 100, Math.max(Math.abs(minScore), Math.abs(maxScore)) * Number.EPSILON * 2) : 0.5;
   const start = Math.floor(minScore / binWidth) * binWidth - binWidth;
   const end = Math.ceil(maxScore / binWidth) * binWidth + binWidth;
   const bins: number[] = [];
@@ -6592,6 +7858,7 @@ function buildReportTwoGroupHistogramSvg(referencePoints: Array<Record<string, a
   const caseX = caseScore !== null ? scaleX(caseScore) : null;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 380" role="img" aria-label="Two-group discriminant function histogram">
     <rect width="700" height="380" fill="#ffffff"/>
+    ${colorMap.mode === 'color_vision' ? `<defs><pattern id="fd4-report-cvd-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="${graphColorFor(groups[1], module, colorMap)}"/><line x1="0" y1="0" x2="0" y2="7" stroke="#111827" stroke-width="2"/></pattern></defs>` : ''}
     <text x="350" y="26" text-anchor="middle" font-size="16" font-weight="700" fill="#172b3d">Two-group discriminant function results</text>
     <line x1="${chart.left}" x2="${chart.left + chart.width}" y1="${chart.top + chart.height}" y2="${chart.top + chart.height}" stroke="#222" stroke-width="1"/>
     <line x1="${chart.left}" x2="${chart.left}" y1="${chart.top}" y2="${chart.top + chart.height}" stroke="#222" stroke-width="1"/>
@@ -6599,25 +7866,27 @@ function buildReportTwoGroupHistogramSvg(referencePoints: Array<Record<string, a
     ${bars.filter((bar) => bar.count > 0).map((bar) => {
       const x = scaleX(bar.binStart) + barGap + bar.groupIndex * (barWidth + barGap);
       const y = scaleY(bar.proportion);
-      return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${(chart.top + chart.height - y).toFixed(2)}" fill="${graphColorFor(bar.group, module, colorMap)}" opacity="0.92"/>`;
+      const fill = colorMap.mode === 'color_vision' && bar.groupIndex === 1 ? 'url(#fd4-report-cvd-hatch)' : graphColorFor(bar.group, module, colorMap);
+      return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${(chart.top + chart.height - y).toFixed(2)}" fill="${fill}" opacity="0.92"${colorMap.mode === 'color_vision' ? ' stroke="#111827" stroke-width="0.6"' : ''}/>`;
     }).join('')}
     ${caseX !== null ? `<line x1="${caseX.toFixed(2)}" x2="${caseX.toFixed(2)}" y1="${chart.top}" y2="${chart.top + chart.height}" stroke="#111" stroke-width="2" stroke-dasharray="5 5"/><rect x="${(caseX - 8).toFixed(2)}" y="${chart.top + chart.height - 22}" width="16" height="16" fill="#fff" stroke="#111"/><text x="${caseX.toFixed(2)}" y="${chart.top + chart.height - 9}" text-anchor="middle" font-size="11" font-weight="700">X</text>` : ''}
     <text x="20" y="${chart.top - 8}" font-size="12" font-weight="700" fill="#172b3d">Proportion</text>
     <text x="350" y="360" text-anchor="middle" font-size="12" font-weight="700" fill="#172b3d">${caseScore !== null ? `DF Score = ${caseScore.toFixed(2)}; ` : ''}sectioning point = 0</text>
-    ${groups.map((group, index) => `<g transform="translate(${index === 0 ? 62 : 360} 42)"><rect width="10" height="10" fill="${graphColorFor(group, module, colorMap)}"/><text x="18" y="10" font-size="12" font-weight="700" fill="#172b3d">${escapeHtml(group)} (${groupTotals.get(group) ?? 0})</text></g>`).join('')}
+    ${groups.map((group, index) => `<g transform="translate(${index === 0 ? 62 : 360} 42)"><rect width="10" height="10" fill="${colorMap.mode === 'color_vision' && index === 1 ? 'url(#fd4-report-cvd-hatch)' : graphColorFor(group, module, colorMap)}"${colorMap.mode === 'color_vision' ? ' stroke="#111827"' : ''}/><text x="18" y="10" font-size="12" font-weight="700" fill="#172b3d">${escapeHtml(labelForDatasetCode(labels, group))} (${groupTotals.get(group) ?? 0})</text></g>`).join('')}
   </svg>`;
 }
 
 function buildReportCanonicalScatterSvg(
   referencePoints: Array<Record<string, any>>,
   centroids: Array<Record<string, any>>,
-  casePoint: Record<string, any>,
+  casePoint: Record<string, any> | null,
   module: ModuleId,
   colorMap: GraphColorMap,
   eigenvalueProportions: any[] = [],
-  orientationMultiplier = -1
+  orientationMultiplier = -1,
+  labels?: ImportedDisplayLabels
 ) {
-  const valueFor = (point: Record<string, any>, key: string) => {
+  const valueFor = (point: Record<string, any> | null, key: string) => {
     const value = reportPointNumber(point, key);
     return value === null ? null : value * orientationMultiplier;
   };
@@ -6625,12 +7894,14 @@ function buildReportCanonicalScatterSvg(
   const xs = allPoints.map((point) => valueFor(point, 'LD1')).filter((value): value is number => value !== null);
   const ys = allPoints.map((point) => valueFor(point, 'LD2')).filter((value): value is number => value !== null);
   if (!xs.length || !ys.length) return '';
-  const padX = Math.max(0.5, (Math.max(...xs) - Math.min(...xs)) * 0.08);
-  const padY = Math.max(0.5, (Math.max(...ys) - Math.min(...ys)) * 0.08);
-  const minX = Math.min(...xs) - padX;
-  const maxX = Math.max(...xs) + padX;
-  const minY = Math.min(...ys) - padY;
-  const maxY = Math.max(...ys) + padY;
+  const [leftX, rightX] = scoreBounds(xs);
+  const [bottomY, topY] = scoreBounds(ys);
+  const padX = Math.max(0.5, (rightX - leftX) * 0.08);
+  const padY = Math.max(0.5, (topY - bottomY) * 0.08);
+  const minX = leftX - padX;
+  const maxX = rightX + padX;
+  const minY = bottomY - padY;
+  const maxY = topY + padY;
   const chart = { left: 72, top: 34, width: 510, height: 300 };
   const scaleX = (x: number) => scaleLinear(x, minX, maxX, chart.left, chart.left + chart.width);
   const scaleY = (y: number) => scaleLinear(y, minY, maxY, chart.top + chart.height, chart.top);
@@ -6644,12 +7915,17 @@ function buildReportCanonicalScatterSvg(
     })
     .filter((point): point is { label: string; x: number; y: number } => Boolean(point));
   const reportEllipses = buildCanonicalEllipses(reportReferencePlotPoints, scaleX, scaleY, module, colorMap);
-  const ellipseElements = reportEllipses.map((ellipse) => `<ellipse cx="${ellipse.cx.toFixed(2)}" cy="${ellipse.cy.toFixed(2)}" rx="${ellipse.rx.toFixed(2)}" ry="${ellipse.ry.toFixed(2)}" transform="rotate(${ellipse.angle.toFixed(2)} ${ellipse.cx.toFixed(2)} ${ellipse.cy.toFixed(2)})" fill="${ellipse.color}" fill-opacity="0.08" stroke="${ellipse.color}" stroke-opacity="0.65" stroke-width="1.2"/>`).join('');
-  const refElements = referencePoints.slice(0, 1400).map((point) => {
+  const ellipseElements = reportEllipses.map((ellipse) => {
+    const dash = graphDashForLabel(ellipse.label, colorMap);
+    return `<ellipse cx="${ellipse.cx.toFixed(2)}" cy="${ellipse.cy.toFixed(2)}" rx="${ellipse.rx.toFixed(2)}" ry="${ellipse.ry.toFixed(2)}" transform="rotate(${ellipse.angle.toFixed(2)} ${ellipse.cx.toFixed(2)} ${ellipse.cy.toFixed(2)})" fill="${ellipse.color}" fill-opacity="0.08" stroke="${ellipse.color}" stroke-opacity="0.8" stroke-width="1.5"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`;
+  }).join('');
+  const shownReferences = labels ? sampleReferencePoints(referencePoints, reportPointGroup) : referencePoints.slice(0, 1400);
+  const sampleMessage = labels ? sampledPlotMessage(shownReferences.length, referencePoints.length) : '';
+  const refElements = shownReferences.map((point) => {
     const x = valueFor(point, 'LD1'); const y = valueFor(point, 'LD2');
     if (x === null || y === null) return '';
     const group = reportPointGroup(point);
-    return `<circle cx="${scaleX(x).toFixed(2)}" cy="${scaleY(y).toFixed(2)}" r="1.8" fill="${graphColorFor(group, module, colorMap)}" opacity="0.45"/>`;
+    return reportMarkerSvg(group, scaleX(x), scaleY(y), 1.9, colorMap, 0.55);
   }).join('');
   const centroidElements = centroids.map((point) => {
     const x = valueFor(point, 'LD1'); const y = valueFor(point, 'LD2');
@@ -6657,7 +7933,7 @@ function buildReportCanonicalScatterSvg(
     const group = reportPointGroup(point);
     const centroidX = scaleX(x);
     const labelOnLeft = centroidX > 325;
-    return `<g><circle cx="${centroidX.toFixed(2)}" cy="${scaleY(y).toFixed(2)}" r="6" fill="${graphColorFor(group, module, colorMap)}" stroke="#111" stroke-width="1.4"/><text x="${(centroidX + (labelOnLeft ? -8 : 8)).toFixed(2)}" y="${(scaleY(y)+4).toFixed(2)}" text-anchor="${labelOnLeft ? 'end' : 'start'}" font-size="11" font-weight="700" fill="#172b3d">${escapeHtml(group)}</text></g>`;
+    return `<g>${reportMarkerSvg(group, centroidX, scaleY(y), 5.8, colorMap, 0.95)}<text x="${(centroidX + (labelOnLeft ? -8 : 8)).toFixed(2)}" y="${(scaleY(y)+4).toFixed(2)}" text-anchor="${labelOnLeft ? 'end' : 'start'}" font-size="11" font-weight="700" fill="#172b3d">${escapeHtml(labelForDatasetCode(labels, group))}</text></g>`;
   }).join('');
   const caseX = valueFor(casePoint, 'LD1');
   const caseY = valueFor(casePoint, 'LD2');
@@ -6675,49 +7951,43 @@ function buildReportCanonicalScatterSvg(
     <line x1="${chart.left}" x2="${chart.left}" y1="${chart.top}" y2="${chart.top + chart.height}" stroke="#222"/>
     <text x="${chart.left + chart.width / 2}" y="378" text-anchor="middle" font-size="12" font-weight="700">${escapeHtml(xLabel)}</text>
     <text x="18" y="${chart.top + chart.height / 2}" transform="rotate(-90 18 ${chart.top + chart.height / 2})" text-anchor="middle" font-size="12" font-weight="700">${escapeHtml(yLabel)}</text>
+    ${sampleMessage ? `<text x="${chart.left}" y="378" font-size="10" fill="#526779">${escapeHtml(sampleMessage)}</text>` : ''}
     ${ellipseElements}${refElements}${centroidElements}${caseElement}
   </svg>`;
 }
 
 function buildReportTernarySvg(result: AnalyzeResponse, colorMap: GraphColorMap) {
-  const ext = result.result?.extended_results ?? {};
-  const rows = Array.isArray(ext.reference_posterior_probabilities) ? ext.reference_posterior_probabilities : [];
-  if (!rows.length) return '';
-  const groups = Array.from(new Set(rows.map((row: Record<string, any>) => reportPointGroup(row)).filter(Boolean))) as string[];
-  if (groups.length !== 3) return '';
+  const graphData = result.result?.graph_data ?? result.result?.extended_results ?? {};
+  const labels = importedDatasetDisplayLabels(result.result);
+  const rows: Array<Record<string, any>> = Array.isArray(graphData.reference_posterior_probabilities) ? graphData.reference_posterior_probabilities : [];
+  const groups = fittedTernaryGroups(result);
+  if (!rows.length || !groups) return '';
   const module = reportGraphModule(result);
-  const vertices = ternaryVerticesForLabels(groups);
-  const normalize = (row: Record<string, any>) => {
-    const probs = groups.map((group) => Math.max(0, Number(row[group] ?? 0)));
-    const sum = probs.reduce((acc, value) => acc + value, 0);
-    return Number.isFinite(sum) && sum > 0 ? probs.map((value) => value / sum) : null;
-  };
-  const pointFor = (weights: number[]) => ({
-    x: weights[0] * vertices[0].x + weights[1] * vertices[1].x + weights[2] * vertices[2].x,
-    y: weights[0] * vertices[0].y + weights[1] * vertices[1].y + weights[2] * vertices[2].y
-  });
-  const pointElements = rows.slice(0, 1600).map((row: Record<string, any>, index: number) => {
-    const weights = normalize(row);
-    if (!weights) return '';
-    const point = pointFor(weights);
+  const vertices = ternaryVerticesForLabels(groups.map((group) => labelForDatasetCode(labels, group)));
+  const shownReferences = labels ? sampleReferencePoints(rows, reportPointGroup) : rows.slice(0, 1600);
+  const sampleMessage = labels ? sampledPlotMessage(shownReferences.length, rows.length) : '';
+  const pointElements = shownReferences.map((row: Record<string, any>) => {
+    const point = ternaryPosteriorPoint(row, groups, vertices);
+    if (!point) return '';
     const group = reportPointGroup(row);
-    return `<circle cx="${point.x.toFixed(2)}" cy="${point.y.toFixed(2)}" r="3" fill="${graphColorFor(group, module, colorMap)}" fill-opacity="0.85"/>`;
+    return reportMarkerSvg(group, point.x, point.y, 3, colorMap, 0.85);
   }).join('');
-  const caseRaw = Array.isArray(ext.case_posterior_probabilities) ? ext.case_posterior_probabilities[0] : ext.case_posterior_probabilities;
-  const caseWeights = caseRaw ? normalize(caseRaw) : null;
-  const casePoint = caseWeights ? pointFor(caseWeights) : null;
+  const caseRaw = Array.isArray(graphData.case_posterior_probabilities) ? graphData.case_posterior_probabilities[0] : graphData.case_posterior_probabilities;
+  const casePoint = caseRaw ? ternaryPosteriorPoint(caseRaw, groups, vertices) : null;
   const caseElement = casePoint ? `<g transform="translate(${casePoint.x.toFixed(2)} ${casePoint.y.toFixed(2)})"><path d="M 0 -10 L 10 0 L 0 10 L -10 0 Z" fill="#111827" stroke="#facc15" stroke-width="2"/><text x="13" y="5" font-size="12" font-weight="700">Case</text></g>` : '';
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 530" role="img" aria-label="Ternary posterior probability plot">
     <rect width="700" height="530" fill="#ffffff"/>
     <text x="350" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#172b3d">Ternary Plot</text>
     <polygon points="${vertices.map((v) => `${v.x},${v.y}`).join(' ')}" fill="#ffffff" stroke="#111" stroke-width="1.6"/>
     ${pointElements}${caseElement}
-    ${groups.map((group, index) => `<text x="${vertices[index].x}" y="${vertices[index].y + (index === 2 ? -14 : 30)}" text-anchor="middle" font-size="14" font-weight="900" fill="${graphColorFor(group, module, colorMap)}">${escapeHtml(group)}</text>`).join('')}
+    ${sampleMessage ? `<text x="350" y="520" text-anchor="middle" font-size="11" fill="#526779">${escapeHtml(sampleMessage)}</text>` : ''}
+    ${groups.map((group, index) => `<text x="${vertices[index].x}" y="${vertices[index].y + (index === 2 ? -14 : 30)}" text-anchor="middle" font-size="14" font-weight="900" fill="${graphColorFor(group, module, colorMap)}">${escapeHtml(labelForDatasetCode(labels, group))}</text>`).join('')}
   </svg>`;
 }
 
 function buildReportDendrogramSvg(result: AnalyzeResponse, colorMap: GraphColorMap) {
   const ext = result.result?.extended_results ?? {};
+  const labels = importedDatasetDisplayLabels(result.result);
   const centroids = Array.isArray(ext.group_mean_canonical_scores) ? ext.group_mean_canonical_scores : [];
   const matrixRows = Array.isArray(ext.pairwise_mahalanobis) ? ext.pairwise_mahalanobis : [];
   const matrix = centroids.length >= 2 ? buildCentroidSquaredDistanceMatrix(centroids) : normalizePairwiseMatrix(matrixRows);
@@ -6725,7 +7995,7 @@ function buildReportDendrogramSvg(result: AnalyzeResponse, colorMap: GraphColorM
   const module = reportGraphModule(result);
   const tree = buildAverageLinkageTree(matrix.labels, matrix.distances);
   const leaves = collectClusterLeaves(tree);
-  const chartLeft = svgLabelColumnLeft(leaves);
+  const chartLeft = svgLabelColumnLeft(leaves.map((leaf) => labelForDatasetCode(labels, leaf)));
   const chart = { left: chartLeft, right: 650, top: 44, width: 650 - chartLeft, height: 271 };
   const labelX = chart.left - 12;
   const yStep = leaves.length > 1 ? chart.height / (leaves.length - 1) : chart.height;
@@ -6749,25 +8019,43 @@ function buildReportDendrogramSvg(result: AnalyzeResponse, colorMap: GraphColorM
     <rect width="700" height="405" fill="#ffffff"/>
     <text x="350" y="24" text-anchor="middle" font-size="16" font-weight="900" fill="#102538">Dendrogram of Group Relationships</text>
     <g stroke="#111" stroke-width="1.55" stroke-linecap="square" shape-rendering="crispEdges">${paths.join('')}</g>
-    ${leaves.map((label) => `<text x="${labelX}" y="${((leafY.get(label) ?? 0) + 5).toFixed(2)}" text-anchor="end" font-size="14" font-weight="900" fill="${graphColorFor(label, module, colorMap)}">${escapeHtml(label)}</text>`).join('')}
+    ${leaves.map((label) => `<text x="${labelX}" y="${((leafY.get(label) ?? 0) + 5).toFixed(2)}" text-anchor="end" font-size="14" font-weight="900" fill="${graphColorFor(label, module, colorMap)}">${escapeHtml(labelForDatasetCode(labels, label))}</text>`).join('')}
     <line x1="${chart.left}" x2="${chart.right}" y1="340" y2="340" stroke="#111" stroke-width="1.55" shape-rendering="crispEdges"/>
     ${ticks.map((tick) => `<g><line x1="${xFor(tick).toFixed(2)}" x2="${xFor(tick).toFixed(2)}" y1="336" y2="344" stroke="#111" stroke-width="1.55"/><text x="${xFor(tick).toFixed(2)}" y="362" text-anchor="middle" font-size="11">${tick.toFixed(tick < 10 ? 1 : 0)}</text></g>`).join('')}
     <text x="${(chart.left + chart.right) / 2}" y="390" text-anchor="middle" font-size="12" font-weight="700">Mahalanobis Distance</text>
   </svg>`;
 }
 
-function buildReportCanonical3dSvg(result: AnalyzeResponse, colorMap: GraphColorMap) {
+function buildReportCanonical3dSvg(result: AnalyzeResponse, colorMap: GraphColorMap, orientationMultiplier: 1 | -1) {
   const ext = result.result?.extended_results ?? {};
+  const labels = importedDatasetDisplayLabels(result.result);
   const referencePoints = Array.isArray(ext.reference_canonical_scores) ? ext.reference_canonical_scores : [];
   if (!referencePoints.some((point: Record<string, any>) => reportPointNumber(point, 'LD3') !== null)) return '';
   const centroids = Array.isArray(ext.group_mean_canonical_scores) ? ext.group_mean_canonical_scores : [];
   const caseRaw = ext.case_canonical_score ?? result.result?.case_canonical_score ?? null;
   const casePoint = Array.isArray(caseRaw) ? caseRaw[0] : caseRaw;
   const module = reportGraphModule(result);
-  const points = referencePoints.map((point: Record<string, any>, index: number) => ({ id: String(point.RecID ?? index), group: reportPointGroup(point), x: reportPointNumber(point, 'LD1'), y: reportPointNumber(point, 'LD2'), z: reportPointNumber(point, 'LD3'), kind: 'reference' })).filter((point: any) => point.x !== null && point.y !== null && point.z !== null);
-  const centroidPoints = centroids.map((point: Record<string, any>) => ({ id: reportPointGroup(point), group: reportPointGroup(point), x: reportPointNumber(point, 'LD1'), y: reportPointNumber(point, 'LD2'), z: reportPointNumber(point, 'LD3'), kind: 'centroid' })).filter((point: any) => point.x !== null && point.y !== null && point.z !== null);
-  const case3d = casePoint ? { id: 'case', group: 'Case', x: reportPointNumber(casePoint, 'LD1'), y: reportPointNumber(casePoint, 'LD2'), z: reportPointNumber(casePoint, 'LD3'), kind: 'case' } : null;
-  const all = [...points, ...centroidPoints, ...(case3d && case3d.x !== null && case3d.y !== null && case3d.z !== null ? [case3d] : [])];
+  const shownReferences = labels ? sampleReferencePoints(referencePoints, reportPointGroup) : referencePoints;
+  const sampleMessage = labels ? sampledPlotMessage(shownReferences.length, referencePoints.length) : '';
+  const coordinates = (point: Record<string, any>) => {
+    const x = reportPointNumber(point, 'LD1');
+    const y = reportPointNumber(point, 'LD2');
+    const z = reportPointNumber(point, 'LD3');
+    return x === null || y === null || z === null ? null : {
+      x: x * orientationMultiplier, y: y * orientationMultiplier, z: z * orientationMultiplier
+    };
+  };
+  const points = shownReferences.flatMap((point: Record<string, any>, index: number) => {
+    const oriented = coordinates(point);
+    return oriented ? [{ id: String(point.RecID ?? index), group: reportPointGroup(point), ...oriented, kind: 'reference' }] : [];
+  });
+  const centroidPoints = centroids.flatMap((point: Record<string, any>) => {
+    const oriented = coordinates(point);
+    return oriented ? [{ id: reportPointGroup(point), group: reportPointGroup(point), ...oriented, kind: 'centroid' }] : [];
+  });
+  const caseCoordinates = casePoint ? coordinates(casePoint) : null;
+  const case3d = caseCoordinates ? { id: 'case', group: 'Case', ...caseCoordinates, kind: 'case' } : null;
+  const all = [...points, ...centroidPoints, ...(case3d ? [case3d] : [])];
   if (!all.length) return '';
   const angleX = 28 * Math.PI / 180;
   const angleZ = -38 * Math.PI / 180;
@@ -6781,7 +8069,8 @@ function buildReportCanonical3dSvg(result: AnalyzeResponse, colorMap: GraphColor
   };
   const projected = all.map((point: any) => ({ ...point, ...projectRaw(Number(point.x), Number(point.y), Number(point.z)) })).sort((a: any, b: any) => a.z - b.z);
   const xs = projected.map((point: any) => point.x); const ys = projected.map((point: any) => point.y);
-  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const [minX, maxX] = scoreBounds(xs);
+  const [minY, maxY] = scoreBounds(ys);
   const scaleX = (x: number) => 330 + ((x - (minX + maxX) / 2) / Math.max(maxX - minX, 0.001)) * 430 * zoom;
   const scaleY = (y: number) => 205 - ((y - (minY + maxY) / 2) / Math.max(maxY - minY, 0.001)) * 270 * zoom;
   const axisLength = 150 * zoom;
@@ -6789,16 +8078,17 @@ function buildReportCanonical3dSvg(result: AnalyzeResponse, colorMap: GraphColor
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 430" role="img" aria-label="3D canonical scatterplot">
     <rect width="700" height="430" fill="#ffffff"/>
     <text x="350" y="24" text-anchor="middle" font-size="16" font-weight="700" fill="#172b3d">3D Canonical Plot</text>
+    ${sampleMessage ? `<text x="16" y="418" font-size="11" fill="#526779">${escapeHtml(sampleMessage)}</text>` : ''}
     ${axis.map((a) => `<g><line x1="350" y1="215" x2="${(350 + a.x * axisLength).toFixed(2)}" y2="${(215 - a.y * axisLength).toFixed(2)}" stroke="#111" stroke-width="1"/><text x="${(350 + a.x * (axisLength + 14)).toFixed(2)}" y="${(215 - a.y * (axisLength + 14)).toFixed(2)}" font-size="12" font-weight="700" fill="#000080">${a.label}</text></g>`).join('')}
-    ${projected.slice(0, 1800).map((point: any) => {
+    ${(labels ? projected : projected.slice(0, 1800)).map((point: any) => {
       const color = point.kind === 'case' ? '#111827' : graphColorFor(point.group, module, colorMap);
       const x = scaleX(point.x), y = scaleY(point.y);
       if (point.kind === 'centroid') {
         const labelOnLeft = x > 350;
-        return `<g transform="translate(${x.toFixed(2)} ${y.toFixed(2)})"><rect x="-5" y="-5" width="10" height="10" fill="${color}" stroke="#111"/><text x="${labelOnLeft ? -10 : 10}" y="4" text-anchor="${labelOnLeft ? 'end' : 'start'}" font-size="11" font-weight="700">${escapeHtml(point.group)}</text></g>`;
+        return `<g>${reportMarkerSvg(point.group, x, y, 5.5, colorMap, 0.95)}<text x="${(x + (labelOnLeft ? -10 : 10)).toFixed(2)}" y="${(y + 4).toFixed(2)}" text-anchor="${labelOnLeft ? 'end' : 'start'}" font-size="11" font-weight="700">${escapeHtml(labelForDatasetCode(labels, point.group))}</text></g>`;
       }
       if (point.kind === 'case') return `<path d="M ${x.toFixed(2)} ${(y - 9).toFixed(2)} L ${(x + 9).toFixed(2)} ${y.toFixed(2)} L ${x.toFixed(2)} ${(y + 9).toFixed(2)} L ${(x - 9).toFixed(2)} ${y.toFixed(2)} Z" fill="${color}" stroke="#facc15" stroke-width="2"/>`;
-      return `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.5" fill="${color}" fill-opacity="0.82"/>`;
+      return reportMarkerSvg(point.group, x, y, 2.5, colorMap, 0.82);
     }).join('')}
   </svg>`;
 }
@@ -6902,36 +8192,43 @@ function caseReportCommonSummaryRows(analysis: CaseReportAnalysis) {
   const rows: Array<Record<string, any>> = [];
   if (analysis.runNumber !== null) rows.push({ item: 'Run Log entry', value: `RUN ${analysis.runNumber}` });
   rows.push({ item: 'Completed', value: analysis.timestamp || 'Timestamp unavailable' });
+  if (analysis.result.wrapper_version) rows.push({ item: 'FD4 version', value: analysis.result.wrapper_version });
+  if (analysis.result.engine_version) rows.push({ item: 'R engine version', value: analysis.result.engine_version });
+  const referenceVersion = analysis.result.result?.reference_dataset?.version;
+  if (referenceVersion) rows.push({ item: 'Reference dataset version', value: referenceVersion });
   return rows;
 }
 
 function caseReportDfaSummaryRows(analysis: CaseReportAnalysis) {
   const r = analysis.result.result ?? {};
   const rows = caseReportCommonSummaryRows(analysis);
-  const variables = Array.isArray(r.variables_used) ? r.variables_used.map(String).filter(Boolean) : [];
-  const groups = Array.isArray(r.group_selection?.resolved_groups)
-    ? r.group_selection.resolved_groups.map(String).filter(Boolean)
-    : Array.isArray(r.groups) ? r.groups.map(String).filter(Boolean) : [];
+  const imported = analysis.lane === 'imported_dataset';
+  const labels = importedDatasetDisplayLabels(r);
+  const label = (code: unknown) => labelForDatasetCode(labels, String(code ?? ''));
+  const variables = Array.isArray(r.variables_used) ? r.variables_used.map(label).filter(Boolean) : [];
+  const groupCodes = r.group_selection?.resolved_groups ?? r.groups;
+  const groups = Array.isArray(groupCodes) ? groupCodes.map(label).filter(Boolean) : [];
   const stepwise = r.stepwise ?? {};
   const classification = r.classification ?? {};
   const relationship = Array.isArray(r.relationship) ? r.relationship : [];
   const predictedGroup = classification.predicted_group !== undefined && classification.predicted_group !== null
     ? String(classification.predicted_group)
-    : String(relationship[0]?.group ?? '');
+    : imported ? '' : String(relationship[0]?.group ?? '');
   const predictedRow = relationship.find((row: Record<string, any>) => String(row.group ?? '') === predictedGroup) ?? relationship[0];
 
-  if (variables.length) rows.push({ item: 'Measurements used', value: variables.join(', ') });
+  if (variables.length) rows.push({ item: imported ? 'Variables used' : 'Measurements used', value: variables.join(', ') });
   if (groups.length) rows.push({ item: 'Reference groups', value: groups.join(', ') });
-  rows.push({ item: 'Transformation', value: r.transformation && r.transformation !== 'none' ? String(r.transformation).toUpperCase() : 'None' });
+  if (imported) rows.push(...importedTransformationRows(analysis.result), ...importedRunDetailRows(analysis.result));
+  else rows.push({ item: 'Transformation', value: r.transformation && r.transformation !== 'none' ? String(r.transformation).toUpperCase() : 'None' }, ...shapeDetailsRows(r));
   rows.push({ item: 'Stepwise variable selection', value: stepwise.label ?? (stepwise.active ? 'Stepwise selected' : 'None') });
   if (stepwise.active && Array.isArray(stepwise.selected_variables) && stepwise.selected_variables.length) {
-    rows.push({ item: 'Stepwise retained measurements', value: stepwise.selected_variables.join(', ') });
+    rows.push({ item: imported ? 'Stepwise retained variables' : 'Stepwise retained measurements', value: stepwise.selected_variables.map(label).join(', ') });
   }
 
-  if (classification.case_classified === false) {
+  if (imported ? !r.classify_case : classification.case_classified === false) {
     rows.push({ item: 'Classification mode', value: 'Group classification only' });
   } else {
-    if (predictedGroup) rows.push({ item: 'Predicted group', value: predictedGroup });
+    if (predictedGroup) rows.push({ item: 'Predicted group', value: label(predictedGroup) });
     if (predictedRow?.d_squared !== undefined) rows.push({ item: 'D²', value: formatNumber(predictedRow.d_squared) });
     if (predictedRow?.posterior_probability !== undefined) rows.push({ item: 'Posterior probability', value: formatProbability(predictedRow.posterior_probability) });
     if (predictedRow?.typicality_f !== undefined) rows.push({ item: 'Typ. F', value: formatProbability(predictedRow.typicality_f) });
@@ -6947,9 +8244,9 @@ function caseReportDfaSummaryRows(analysis: CaseReportAnalysis) {
   if (classification.total_correct) {
     const percent = Number(classification.total_correct.percent);
     const percentText = Number.isFinite(percent) ? percent.toFixed(1) : '—';
-    const rateLabel = classification.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation);
+    const rateLabel = imported ? classificationAccuracyLabel(r) : `${classification.rate_estimation?.label ?? classificationRateLabel(r.classification_rate_estimation)} accuracy`;
     rows.push({
-      item: `${rateLabel} accuracy`,
+      item: rateLabel,
       value: `${percentText}% (${classification.total_correct.correct ?? '—'}/${classification.total_correct.total ?? '—'})`
     });
   }
@@ -6960,6 +8257,13 @@ function caseReportDfaSummaryRows(analysis: CaseReportAnalysis) {
   const outliers = r.outliers ?? r.extended_results?.outliers ?? {};
   if (outliers.detected_count !== undefined) rows.push({ item: 'Reference outliers detected', value: outliers.detected_count });
   if (outliers.excluded_count !== undefined && Number(outliers.excluded_count) > 0) rows.push({ item: 'Reference IDs excluded', value: outliers.excluded_count });
+  if (imported && Array.isArray(outliers.excluded_ids) && outliers.excluded_ids.length) {
+    rows.push({ item: 'Excluded record IDs', value: outliers.excluded_ids.join(', ') });
+  }
+  if (imported && predictedGroup && !r.classification_safeguard?.enabled) rows.push({
+    item: 'Interpreting the predicted group',
+    value: 'The predicted group is the best match among the selected reference groups, even when typicality is low.'
+  });
 
   const warnings: string[] = [];
   if (r.classification_safeguard?.triggered) warnings.push(String(r.classification_safeguard.message ?? 'Classification withheld by the Typ. F safeguard.'));
@@ -6988,7 +8292,8 @@ function caseReportStatureSummaryRows(analysis: CaseReportAnalysis, options: Rep
   if (best) {
     rows.push({ item: 'Best-ranked equation', value: best.Measurement ?? best.measurement ?? '—' });
     rows.push({ item: 'Point estimate', value: `${formatStatureCell('Point_Est', best.Point_Est ?? best.point_estimate, units)} ${statureUnitAbbreviation(units)}` });
-    rows.push({ item: 'Prediction interval', value: `${formatStatureCell('L', best.L ?? best.lower, units)}–${formatStatureCell('U', best.U ?? best.upper, units)} ${statureUnitAbbreviation(units)}` });
+    rows.push({ item: staturePredictionIntervalLabel(statureOptions.prediction_interval_level), value: `${formatStatureCell('L', best.L ?? best.lower, units)}–${formatStatureCell('U', best.U ?? best.upper, units)} ${statureUnitAbbreviation(units)}` });
+    if (best.PI != null) rows.push({ item: 'Prediction interval half-width', value: formatStatureIntervalHalfWidth(best.PI, units) });
     const rSquared = best['R-Square'] ?? best.R_square ?? best.R_Square ?? best.R2 ?? best.r_squared;
     if (rSquared !== undefined) rows.push({ item: 'Equation R²', value: formatStatureCell('R_square', rSquared, units) });
   }
@@ -7030,10 +8335,13 @@ function buildCaseAnalysisSummaryText(analyses: CaseReportAnalysis[], options: R
 
 function caseReportGraphSnapshots(analysis: CaseReportAnalysis, options: ReportOptions): CaseReportGraphSnapshot[] {
   if (Array.isArray(analysis.graphSnapshots) && analysis.graphSnapshots.length) {
-    return analysis.graphSnapshots.map((snapshot) => ({ ...snapshot }));
+    const hasFittedTernaryGroups = fittedTernaryGroups(analysis.result) !== null;
+    return analysis.graphSnapshots
+      .filter((snapshot) => snapshot.fileName !== 'ternary_plot.svg' || hasFittedTernaryGroups)
+      .map((snapshot) => ({ ...snapshot }));
   }
   const display = caseReportDisplaySettings(analysis, options);
-  return buildReportGraphObjects(analysis.result, display.statureUnits);
+  return buildReportGraphObjects(analysis.result, display.statureUnits, analysis.displaySettings?.viewMode ?? options.viewMode);
 }
 
 function buildCaseAnalysisGraphsHtml(
@@ -7056,10 +8364,10 @@ function buildCaseAnalysisGraphsHtml(
   return `<section class="case-analysis-graphs"><h2>Case Analysis Graphs</h2><p class="case-analysis-summary-note">${escapeHtml(note)}</p>${laneSections.join('')}</section>`;
 }
 
-function buildReportSections(result: AnalyzeResponse, caseId: string, options: ReportOptions) {
+function buildReportSections(result: AnalyzeResponse, caseId: string, options: ReportOptions, analysis?: CaseReportAnalysis) {
   return [
-    { title: 'Report Summary', rows: reportSummaryRows(result, caseId, options) },
-    { title: 'Analysis Settings', rows: analysisSettingsReportRows(result, options) },
+    { title: 'Report Summary', rows: reportSummaryRows(result, caseId, options, analysis) },
+    { title: 'Analysis Settings', rows: analysisSettingsReportRows(result, options, analysis?.analysisSettings) },
     { title: 'Classification Summary', rows: classificationSummaryRows(result, options) },
     { title: 'Stature Summary', rows: statureSummaryRows(result, options.statureUnits) },
     { title: 'Warnings and Checks', rows: warningReportRows(result) },
@@ -7079,18 +8387,24 @@ function currentCaseReportDisplaySettings(options: ReportOptions): CaseReportDis
   };
 }
 
+const EARLIER_RUN_REPORT_NOTE = 'This report shows a completed run. The active inputs or settings changed after that run.';
+
 function buildCaseReportHtml(currentResult: AnalyzeResponse | null, currentModule: ModuleId, runLogEntries: RunLogEntry[], caseId: string, options: ReportOptions, includePrintControls = false, polishedPdf = false) {
   const analyses = collectLatestCaseReportAnalyses(runLogEntries, currentResult, currentModule, currentCaseReportDisplaySettings(options));
   const summaryHtml = buildCaseAnalysisSummaryHtml(analyses, options);
-  const detailSections = currentResult ? buildReportSections(currentResult, caseId, options) : [];
-  const detailBody = detailSections.map((section) => htmlTable(section.title, section.rows, options.statureUnits)).join('\n');
-  const currentGraphObjects = currentResult ? buildReportGraphObjects(currentResult, options.statureUnits) : [];
+  const currentAnalysis = analyses.find((analysis) => analysis.result === currentResult);
+  const detailSections = currentResult ? buildReportSections(currentResult, caseId, options, currentAnalysis) : [];
+  const labels = importedDatasetDisplayLabels(currentResult?.result);
+  const statureLevel = currentResult?.result?.stature_options?.prediction_interval_level;
+  const detailBody = detailSections.map((section) => htmlTable(section.title, section.rows, options.statureUnits, labels, statureLevel)).join('\n');
+  const currentGraphObjects = currentResult ? buildReportGraphObjects(currentResult, options.statureUnits, options.viewMode, options.matchFd3AxisDirection) : [];
   const graphHtml = currentGraphObjects.length
     ? `<section class="report-graphs"><h2>Graph Snapshots</h2>${currentGraphObjects.map((figure) => `<figure class="report-graph"><figcaption>${escapeHtml(figure.title)}</figcaption>${figure.content}</figure>`).join('')}</section>`
     : '';
   const caseGraphsHtml = buildCaseAnalysisGraphsHtml(analyses, currentResult, currentGraphObjects.length > 0, options);
+  const staleNote = options.resultIsStale ? `<p class="case-analysis-summary-note">${escapeHtml(EARLIER_RUN_REPORT_NOTE)}</p>` : '';
   const detailHtml = currentResult
-    ? `<section class="case-report-detail"><h2 class="report-major-heading">Detailed Analysis</h2><p class="case-report-detail-label">${escapeHtml(operationDisplayName(currentResult.operation))}</p>${detailBody || '<p>No detailed tables are available.</p>'}${graphHtml}</section>`
+    ? `<section class="case-report-detail"><h2 class="report-major-heading">Detailed Analysis</h2><p class="case-report-detail-label">${escapeHtml(operationDisplayName(currentResult))}</p>${staleNote}${detailBody || '<p>No detailed tables are available.</p>'}${graphHtml}</section>`
     : '';
   const reportClass = polishedPdf ? 'report-page polished-pdf-page' : 'report-page';
   const html = `<!doctype html>
@@ -7192,15 +8506,18 @@ ${summaryHtml || '<p>No completed analyses are available for this case.</p>'}${c
 
 function buildCaseReportText(currentResult: AnalyzeResponse | null, currentModule: ModuleId, runLogEntries: RunLogEntry[], caseId: string, options: ReportOptions) {
   const analyses = collectLatestCaseReportAnalyses(runLogEntries, currentResult, currentModule, currentCaseReportDisplaySettings(options));
-  const sections = currentResult ? buildReportSections(currentResult, caseId, options) : [];
+  const currentAnalysis = analyses.find((analysis) => analysis.result === currentResult);
+  const sections = currentResult ? buildReportSections(currentResult, caseId, options, currentAnalysis) : [];
+  const labels = importedDatasetDisplayLabels(currentResult?.result);
   const text = [
     'FORDISC 4.0 Case Analysis Report',
     `Case ID: ${caseId.trim() || '—'}`,
     `Analyst: ${options.analystName.trim() || '—'}`,
     `Generated: ${new Date().toLocaleString()}`,
     buildCaseAnalysisSummaryText(analyses, options),
-    ...(currentResult ? [`\nDetailed Analysis: ${operationDisplayName(currentResult.operation)}`] : []),
-    ...sections.map((section) => textTable(section.title, section.rows, options.statureUnits)).filter(Boolean)
+    ...(currentResult ? [`\nDetailed Analysis: ${operationDisplayName(currentResult)}`] : []),
+    ...(currentResult && options.resultIsStale ? [EARLIER_RUN_REPORT_NOTE] : []),
+    ...sections.map((section) => textTable(section.title, section.rows, options.statureUnits, labels, currentResult?.result?.stature_options?.prediction_interval_level)).filter(Boolean)
   ].filter(Boolean).join('\n');
   return translateText(text, options.interfaceLanguage);
 }
@@ -7231,7 +8548,7 @@ function downloadCaseReportPackage(currentResult: AnalyzeResponse | null, curren
     { name: `${baseName}_case_report.html`, content: buildCaseReportHtml(currentResult, currentModule, runLogEntries, caseId, options) },
     { name: `${baseName}_pdf_ready_case_report.html`, content: buildCaseReportHtml(currentResult, currentModule, runLogEntries, caseId, options, false, true) },
     { name: `${baseName}_case_report.txt`, content: buildCaseReportText(currentResult, currentModule, runLogEntries, caseId, options) },
-    ...(currentResult ? buildReportGraphFiles(currentResult, baseName, options.statureUnits) : []),
+    ...(currentResult ? buildReportGraphFiles(currentResult, baseName, options.statureUnits, options.viewMode, options.matchFd3AxisDirection) : []),
     ...(currentResult ? buildExtendedResultFiles(currentResult, baseName) : [])
   ];
   triggerDownload(createStoredZip(files), `${baseName}_case_report_package.zip`);
@@ -7253,12 +8570,31 @@ function downloadExtendedResultsPackage(result: AnalyzeResponse | null, baseName
   triggerDownload(blob, `${baseName}_extended_results_csv_package.zip`);
 }
 
-function rowsToCsv(rows: Array<Record<string, any>>) {
+function literalImportedCsvCell(value: unknown): unknown {
+  // Spreadsheet programs can evaluate values in quoted CSV cells as formulas.
+  return typeof value === 'string' && /^[\s\uFEFF]*[=+@-]/.test(value) ? `'${value}` : value;
+}
+
+function importedCsvHeadings(columns: string[], labels: ImportedDisplayLabels) {
+  const names = columns.map((column) => labelForDatasetCode(labels, column));
+  const occupied = new Set(names);
+  return names.map((name, index) => {
+    if (name === columns[index] || names.indexOf(name) === names.lastIndexOf(name)) return name;
+    let heading = `${name} [${columns[index]}]`;
+    while (occupied.has(heading)) heading += ' ';
+    occupied.add(heading);
+    return heading;
+  });
+}
+
+function rowsToCsv(rows: Array<Record<string, any>>, labels?: ImportedDisplayLabels) {
   if (!rows.length) return '';
   const columns = Array.from(new Set(rows.flatMap((row) => Object.keys(row))));
+  const headings = labels ? importedCsvHeadings(columns, labels) : columns;
+  const encode = (value: unknown) => csvEscape(labels ? literalImportedCsvCell(value) : value);
   const csvRows = [
-    columns.join(','),
-    ...rows.map((row) => columns.map((column) => csvEscape(row[column])).join(','))
+    headings.map(encode).join(','),
+    ...rows.map((row) => columns.map((column) => encode(importedTableCellLabel(labels, column, row[column]))).join(','))
   ];
   return csvRows.join('\n');
 }
@@ -7271,9 +8607,38 @@ function downloadCsv(rows: Array<Record<string, any>>, filename: string) {
 
 function downloadSvg(elementId: string, filename: string) {
   const element = document.getElementById(elementId);
-  if (!element) return;
-  const clone = element.cloneNode(true) as SVGElement;
+  if (!(element instanceof SVGSVGElement)) return;
+  const clone = element.cloneNode(true) as SVGSVGElement;
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  const charcoal = document.documentElement.dataset.fd4ViewMode === 'low_vision';
+  const styledSelector = charcoal
+    ? 'text, line, .fd4-ternary-plot > polygon, .fd4-3d-canonical-plot > rect, .canonical-sex-legend-surface'
+    : 'text';
+  const sourceShapes = element.querySelectorAll<SVGElement>(styledSelector);
+  clone.querySelectorAll<SVGElement>(styledSelector).forEach((shape, index) => {
+    const style = window.getComputedStyle(sourceShapes[index]);
+    if (charcoal) {
+      shape.style.fill = style.fill;
+      shape.style.stroke = style.stroke;
+      shape.style.strokeWidth = style.strokeWidth;
+    }
+    if (shape.tagName === 'text') {
+      shape.style.fontFamily = style.fontFamily;
+      shape.style.fontSize = style.fontSize;
+      shape.style.fontWeight = style.fontWeight;
+      if (charcoal) shape.style.paintOrder = style.paintOrder;
+    }
+  });
+  if (charcoal) {
+    const { x, y, width, height } = element.viewBox.baseVal;
+    const background = document.createElementNS(clone.namespaceURI, 'rect');
+    background.setAttribute('x', String(x));
+    background.setAttribute('y', String(y));
+    background.setAttribute('width', String(width));
+    background.setAttribute('height', String(height));
+    background.setAttribute('fill', window.getComputedStyle(element).backgroundColor);
+    clone.prepend(background);
+  }
   const blob = new Blob([clone.outerHTML], { type: 'image/svg+xml;charset=utf-8' });
   triggerDownload(blob, filename);
 }
@@ -7382,7 +8747,7 @@ function triggerDownload(blob: Blob, filename: string) {
 function csvEscape(value: any) {
   if (value === null || value === undefined) return '';
   const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
-  if (/[",\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }
 
@@ -7417,11 +8782,28 @@ function convertStatureDisplayNumber(value: any, units: StatureUnits) {
   return units === 'cm' ? numeric * INCH_TO_CM : numeric;
 }
 
-function statureAwareTableHeader(title: string, column: string, units: StatureUnits) {
+function staturePredictionIntervalPercent(level: unknown) {
+  const numeric = Number(level);
+  return numeric > 0 && numeric < 1 ? `${Number((numeric * 100).toFixed(2))}%` : '';
+}
+
+function staturePredictionIntervalLabel(level: unknown) {
+  const percent = staturePredictionIntervalPercent(level);
+  return percent ? `${percent} prediction interval` : 'Prediction interval';
+}
+
+function formatStatureIntervalHalfWidth(value: unknown, units: StatureUnits) {
+  const formatted = formatStatureCell('PI', value, units);
+  return formatted === '—' ? formatted : `±${formatted} ${statureUnitAbbreviation(units)}`;
+}
+
+function statureAwareTableHeader(title: string, column: string, units: StatureUnits, level?: number) {
   const label = humanize(column);
-  return isStatureTableTitle(title) && isStatureDisplayColumn(column)
-    ? `${label} (${statureUnitAbbreviation(units)})`
-    : label;
+  if (!isStatureTableTitle(title) || !isStatureDisplayColumn(column)) return label;
+  const unit = statureUnitAbbreviation(units);
+  if (normalizeColumnForFormat(column) !== 'pi') return `${label} (${unit})`;
+  const percent = staturePredictionIntervalPercent(level);
+  return `${percent ? `${percent} ` : ''}PI (± ${unit})`;
 }
 
 function formatStatureCell(column: string, value: any, units: StatureUnits = 'in') {
@@ -8346,7 +9728,7 @@ function buildLegacyFd3CasePreview(fileName: string, ext: string, headers: strin
   const selectedVariables = rawSelectedVariables.filter((variable) => {
     const metadata = variableMetadata.get(variable);
     if (!metadata?.modules?.includes(suggestedModule)) return false;
-    if (suggestedModule === 'cranial_fdb_dfa' && CRANIAL_FDB_CALCULATED.has(variable)) return false;
+    if (suggestedModule === 'cranial_fdb_dfa' && (metadata.default_analysis_candidate === false || CRANIAL_FDB_CALCULATED.has(variable))) return false;
     if (suggestedModule === 'cranial_howells_dfa' && CRANIAL_HOWELLS_CALCULATED.has(variable)) return false;
     return true;
   });
